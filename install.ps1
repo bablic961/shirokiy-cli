@@ -1,4 +1,4 @@
-﻿# Shirokiy Player CLI — Windows x64 One-Line Installer
+# Shirokiy Player CLI - Windows x64 One-Line Installer
 # Usage:
 #   irm https://raw.githubusercontent.com/bablic961/shirokiy-cli/main/install.ps1 | iex
 
@@ -13,7 +13,7 @@ $BinDir = Join-Path $InstallRoot 'bin'
 $TempZip = Join-Path $env:TEMP "shirokiy-cli-install-$([Guid]::NewGuid().ToString('N').Substring(0,8)).zip"
 
 Write-Host ''
-Write-Host '  SHIROKIY PLAYER CLI — Installer (Windows x64)' -ForegroundColor Cyan
+Write-Host '  SHIROKIY PLAYER CLI - Installer (Windows x64)' -ForegroundColor Cyan
 Write-Host "  Target: $InstallRoot" -ForegroundColor DarkGray
 Write-Host ''
 
