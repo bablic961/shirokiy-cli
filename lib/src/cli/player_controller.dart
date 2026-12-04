@@ -707,10 +707,30 @@ class PlayerController {
         }
       }
 
-      resolved ??= await _catalog.resolveBestStandardStream(
-        remote,
-        noCensure: qualityMode.isNoCensure,
-      );
+      if (resolved == null) {
+        try {
+          resolved = await _catalog.resolveBestStandardStream(
+            remote,
+            noCensure: qualityMode.isNoCensure,
+          );
+        } catch (e) {
+          // If YouTube/SoundCloud timed out in Standard mode, fall back to
+          // GDStudio/NetEase stream resolver so playback still works fast.
+          if (!qualityMode.usesCdLdac) {
+            resolved = await _cdResolver
+                .resolveCdStream(
+                  remote,
+                  exhaustive: false,
+                  noCensure: qualityMode.isNoCensure,
+                )
+                .timeout(
+                  const Duration(seconds: 12),
+                  onTimeout: () => null,
+                );
+          }
+          if (resolved == null) rethrow;
+        }
+      }
       if (gen != _playGen) return;
 
       queue[idx] = track.copyWith(bitrateKbps: resolved.bitrateKbps);

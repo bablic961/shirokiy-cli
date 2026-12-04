@@ -176,7 +176,7 @@ class MpvFfiEngine {
     opt('network-timeout', '15');
     opt('demuxer-max-bytes', '48MiB');
     opt('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
-    opt('ao', 'wasapi');
+    opt('ao', 'wasapi,openal,winmm');
     opt('audio-client-name', 'Shirokiy Player');
     opt('audio-exclusive', 'no');
     opt('audio-channels', 'stereo');
@@ -391,8 +391,9 @@ class MpvFfiEngine {
   }
 
   void setAudioBackend(String backend) {
-    final target =
-        backend.trim().toLowerCase() == 'openal' ? 'openal' : 'wasapi';
+    final target = backend.trim().toLowerCase() == 'openal'
+        ? 'openal,wasapi,winmm'
+        : 'wasapi,openal,winmm';
     setPropertyString('ao', target);
   }
 

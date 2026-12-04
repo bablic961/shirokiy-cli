@@ -343,7 +343,19 @@ class CatalogService {
             track.pageUrl.contains('vk.com/audio'))
         ? 'ytsearch1:${track.artist} - ${track.title}'
         : track.pageUrl;
-    return resolveYtDlpStream(ytTarget);
+    try {
+      return await resolveYtDlpStream(ytTarget);
+    } catch (e) {
+      // Fallback to SoundCloud when YouTube is throttled or unavailable.
+      if (!ytTarget.startsWith('scsearch')) {
+        try {
+          return await resolveYtDlpStream(
+            'scsearch1:${track.artist} - ${track.title}',
+          );
+        } catch (_) {}
+      }
+      rethrow;
+    }
   }
 
   Future<AudioStreamInfo?> _resolveArchiveDirectStream(String detailsUrl) async {
