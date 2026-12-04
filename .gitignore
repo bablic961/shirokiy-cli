@@ -1,0 +1,12 @@
+.dart_tool/
+build/
+.packages
+pubspec.lock
+*.exe
+*.dll
+*.old
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.zip

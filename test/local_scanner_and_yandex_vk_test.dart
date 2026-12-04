@@ -1,0 +1,100 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:path/path.dart' as p;
+import 'package:shirokiy_cli/src/core/models.dart';
+import 'package:shirokiy_cli/src/core/simple_md5.dart';
+import 'package:shirokiy_cli/src/db/library_db.dart';
+import 'package:shirokiy_cli/src/services/catalog_service.dart';
+import 'package:shirokiy_cli/src/services/cd_ldac_resolver.dart';
+import 'package:shirokiy_cli/src/services/download_service.dart';
+import 'package:shirokiy_cli/src/services/yandex_vk_service.dart';
+import 'package:test/test.dart';
+
+void main() {
+  group('YandexVkService & MD5', () {
+    test('md5Hex matches RFC 1321 vectors and Yandex sign', () {
+      expect(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
+      expect(md5Hex('abc'), '900150983cd24fb0d6963f7d28e17f72');
+      expect(
+        YandexVkService.computeYandexDownloadSign(
+          path: '/get-mp3/x/y.mp3',
+          saltS: 'salt',
+        ),
+        md5Hex('XGRlBW9FXlekgbPrRHuSiAget-mp3/x/y.mp3salt'),
+      );
+    });
+
+    test('normalizes tokens and extracts Yandex/VK IDs', () {
+      expect(YandexVkService.normalizeYandexToken('OAuth y0_abc123'), 'y0_abc123');
+      expect(
+        YandexVkService.normalizeVkToken(
+          'https://oauth.vk.com/blank.html#access_token=vk1.a.test_tok&expires_in=0',
+        ),
+        'vk1.a.test_tok',
+      );
+      expect(
+        YandexVkService.extractYandexTrackIdFromUrl(
+          'https://music.yandex.ru/album/55/track/777',
+        ),
+        '777',
+      );
+      final vkTrack = RemoteTrack(
+        id: 'vk_-123_456_key',
+        title: 'Track',
+        artist: 'Artist',
+        sourceId: 'vk_music',
+        pageUrl: 'https://vk.com/audio-123_456_key',
+      );
+      expect(YandexVkService.extractVkAudioId(vkTrack), '-123_456_key');
+    });
+
+    test('YandexVkService reports missing token state cleanly', () {
+      final svc = YandexVkService(
+        dio: Dio(),
+        yandexTokenProvider: () => '',
+        vkTokenProvider: () => '',
+      );
+      expect(svc.hasYandexToken, isFalse);
+      expect(svc.hasVkToken, isFalse);
+    });
+  });
+
+  group('CLI Local Device Scanner', () {
+    test('importPath & scanDeviceMusic discover external tracks and deduplicate', () async {
+      final tmp = await Directory.systemTemp.createTemp('shirokiy_cli_scan_');
+      final db = LibraryDb(
+        profile: LibraryProfile.cli,
+        overrideDbPath: p.join(tmp.path, 'cli_test.db'),
+      );
+      try {
+        final extDir = Directory(p.join(tmp.path, 'ExtMusic'))..createSync();
+        final f = File(p.join(extDir.path, 'Кино - Группа крови.mp3'));
+        await f.writeAsBytes(Uint8List(32768));
+
+        final catalog = CatalogService();
+        final cd = CdLdacResolver();
+        final dl = DownloadService(db: db, cdResolver: cd, catalog: catalog);
+
+        final count1 = await dl.importPath(extDir.path);
+        expect(count1, 1);
+        final tracks = db.getAllTracks();
+        expect(tracks.length, 1);
+        expect(tracks.first.artist, 'Кино');
+        expect(tracks.first.title, 'Группа крови');
+        expect(tracks.first.sourceUrl, startsWith('local_device://'));
+
+        // Re-importing same folder must not duplicate!
+        final count2 = await dl.importPath(extDir.path);
+        expect(count2, 0);
+        expect(db.getAllTracks().length, 1);
+        dl.dispose();
+        cd.dispose();
+      } finally {
+        db.close();
+        await tmp.delete(recursive: true);
+      }
+    });
+  });
+}
