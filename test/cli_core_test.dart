@@ -28,7 +28,7 @@ void main() {
       normalizeLoudness: true,
       trimSilence: true,
     );
-    expect(af, startsWith('lavfi=['));
+    expect(af, isNot(startsWith('lavfi=[')));
     expect(af, contains('volume=-1.5dB'));
     expect(af, contains('equalizer=f=31:'));
     expect(af, contains('dynaudnorm'));

@@ -301,5 +301,5 @@ String buildMpvAudioFilterGraph({
     );
   }
   if (filters.isEmpty) return '';
-  return 'lavfi=[${filters.join(',')}]';
+  return filters.join(',');
 }
