@@ -826,9 +826,20 @@ class CatalogService {
         (data['cover_xl'] ?? data['cover_big'] ?? album.coverUrl)?.toString();
     final albumTitle = (data['title'] ?? album.title).toString();
     final albumIsExplicit = data['explicit_lyrics'] == true;
-    final tracksData = (data['tracks']?['data'] as List<dynamic>?) ?? const [];
+    final tracksData =
+        ((data['tracks']?['data'] as List<dynamic>?) ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .toList()
+          ..sort((a, b) {
+            final discA = (a['disk_number'] as num?)?.round() ?? 1;
+            final discB = (b['disk_number'] as num?)?.round() ?? 1;
+            if (discA != discB) return discA.compareTo(discB);
+            final posA = (a['track_position'] as num?)?.round() ?? 0;
+            final posB = (b['track_position'] as num?)?.round() ?? 0;
+            return posA.compareTo(posB);
+          });
 
-    final currentEntries = tracksData.whereType<Map<String, dynamic>>().map((raw) {
+    final currentEntries = tracksData.map((raw) {
       final artist =
           (raw['artist']?['name'] ?? album.artistName).toString().trim();
       final title = (raw['title'] ?? 'Untitled').toString().trim();

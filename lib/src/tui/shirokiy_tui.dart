@@ -799,11 +799,19 @@ class ShirokiyTui {
     }
   }
 
-  Future<void> _playLocalList(List<Track> tracks, int index) async {
+  Future<void> _playLocalList(
+    List<Track> tracks,
+    int index, {
+    bool preserveOrder = false,
+  }) async {
     if (tracks.isEmpty) return;
     final idx = index.clamp(0, tracks.length - 1);
     try {
-      await controller.playTracks(tracks, index: idx);
+      await controller.playTracks(
+        tracks,
+        index: idx,
+        shuffleOverride: preserveOrder ? false : null,
+      );
       final t = controller.currentTrack ?? tracks[idx];
       _toast = '▶ ${t.artist} — ${t.title}';
     } catch (e) {
@@ -948,6 +956,7 @@ class ShirokiyTui {
                 _clampIdx(_albumTracks.length),
                 fallbackAlbum: controller.currentAlbum?.title,
                 fallbackArt: controller.currentAlbum?.coverUrl,
+                preserveOrder: true,
               ),
             );
           }
@@ -1018,7 +1027,14 @@ class ShirokiyTui {
         } else {
           final tracks = _filteredLibraryTracks();
           if (ev.key == TuiKey.enter && tracks.isNotEmpty) {
-            unawaited(_playLocalList(tracks, _clampIdx(tracks.length)));
+            unawaited(
+              _playLocalList(
+                tracks,
+                _clampIdx(tracks.length),
+                preserveOrder: _librarySubView == LibrarySubView.albums &&
+                    _openedLibraryGroup != null,
+              ),
+            );
           } else if (ch == 'f' && tracks.isNotEmpty) {
             _toggleFavoriteTrack(tracks[_clampIdx(tracks.length)]);
           } else if (ch == 'q' && tracks.isNotEmpty) {
@@ -1558,7 +1574,8 @@ class ShirokiyTui {
             ? t.album!.trim()
             : 'Синглы / Без альбома';
         return alb == _openedLibraryGroup;
-      }).toList();
+      }).toList()
+        ..sort((a, b) => a.addedAt.compareTo(b.addedAt));
     } else if (_librarySubView == LibrarySubView.artists &&
         _openedLibraryGroup != null) {
       raw = raw.where((t) {
@@ -1742,6 +1759,7 @@ class ShirokiyTui {
     int idx, {
     String? fallbackAlbum,
     String? fallbackArt,
+    bool preserveOrder = false,
   }) async {
     final t = list[idx.clamp(0, list.length - 1)];
     _toast = '⟳ Запуск (${controller.qualityMode.label}): ${t.title}...';
@@ -1751,6 +1769,7 @@ class ShirokiyTui {
         index: idx,
         fallbackAlbum: fallbackAlbum,
         fallbackArt: fallbackArt,
+        shuffleOverride: preserveOrder ? false : null,
       );
       _toast = '▶ ${t.artist} — ${t.title}';
     } catch (e) {

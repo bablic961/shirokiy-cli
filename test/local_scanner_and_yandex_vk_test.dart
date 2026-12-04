@@ -226,4 +226,37 @@ void main() {
       expect(orig, greaterThan(remix));
     });
   });
+
+  group('Album playback & library ordering', () {
+    test('playTracks with shuffleOverride=false preserves exact release order', () async {
+      final tmp = await Directory.systemTemp.createTemp('shirokiy_album_ord_');
+      final ctrl = PlayerController(
+        initialProfile: LibraryProfile.cli,
+        overrideDbPath: p.join(tmp.path, 'ord.db'),
+      );
+      try {
+        ctrl.shuffle = true;
+        final tracks = [
+          for (var i = 1; i <= 5; i++)
+            Track(
+              id: 't$i',
+              title: 'Track $i',
+              artist: 'Artist',
+              album: 'Album',
+              filePath: p.join(tmp.path, 'missing_$i.mp3'),
+              durationMs: 180000,
+              addedAt: DateTime(2026, 1, 1, 0, i),
+            ),
+        ];
+        try {
+          await ctrl.playTracks(tracks, index: 0, shuffleOverride: false);
+        } catch (_) {}
+        expect(ctrl.shuffle, isFalse);
+        expect(ctrl.queue.map((t) => t.id).toList(), ['t1', 't2', 't3', 't4', 't5']);
+      } finally {
+        ctrl.dispose();
+        await tmp.delete(recursive: true);
+      }
+    });
+  });
 }

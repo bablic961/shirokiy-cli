@@ -480,7 +480,11 @@ class PlayerController {
 
   // ==================== PLAYBACK & QUEUE ====================
 
-  Future<void> playTracks(List<Track> tracks, {int index = 0}) async {
+  Future<void> playTracks(
+    List<Track> tracks, {
+    int index = 0,
+    bool? shuffleOverride,
+  }) async {
     if (tracks.isEmpty) return;
     _originalQueue
       ..clear()
@@ -488,7 +492,12 @@ class PlayerController {
     queue
       ..clear()
       ..addAll(tracks);
-    if (shuffle && tracks.length > 1) {
+    final useShuffle = shuffleOverride ?? shuffle;
+    if (shuffleOverride != null && shuffleOverride != shuffle) {
+      shuffle = shuffleOverride;
+      _db.setSetting('cli_shuffle', shuffle ? '1' : '0');
+    }
+    if (useShuffle && tracks.length > 1) {
       final first = queue.removeAt(index.clamp(0, tracks.length - 1));
       queue.shuffle(Random());
       queue.insert(0, first);
@@ -521,6 +530,7 @@ class PlayerController {
     int index = 0,
     String? fallbackAlbum,
     String? fallbackArt,
+    bool? shuffleOverride,
   }) async {
     final mapped = remotes
         .map(
@@ -530,7 +540,7 @@ class PlayerController {
           ),
         )
         .toList();
-    await playTracks(mapped, index: index);
+    await playTracks(mapped, index: index, shuffleOverride: shuffleOverride);
   }
 
   Future<void> playRemoteQueueShuffled(
