@@ -213,13 +213,29 @@ class MpvFfiEngine {
       final res = _mpvGetPropStr(_ctx, np);
       if (res == nullptr) return null;
       try {
-        return res.toDartString();
+        return _decodeCStringSafe(res);
       } finally {
         _mpvFree(res.cast<Void>());
       }
+    } catch (_) {
+      return null;
     } finally {
       calloc.free(np);
     }
+  }
+
+  /// Safely decodes a NUL-terminated C string allowing malformed/non-UTF-8
+  /// bytes (such as CP1251 Russian radio ICY titles or legacy ID3 tags)
+  /// without throwing [FormatException].
+  static String _decodeCStringSafe(Pointer<Utf8> ptr) {
+    final raw = ptr.cast<Uint8>();
+    var len = 0;
+    while (len < 65536 && raw[len] != 0) {
+      len++;
+    }
+    if (len == 0) return '';
+    final bytes = raw.asTypedList(len);
+    return utf8.decode(bytes, allowMalformed: true);
   }
 
   void setFlag(String name, bool value) {

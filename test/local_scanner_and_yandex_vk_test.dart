@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
+import 'package:shirokiy_cli/src/cli/player_controller.dart';
+import 'package:shirokiy_cli/src/cli/repl_shell.dart';
 import 'package:shirokiy_cli/src/core/models.dart';
 import 'package:shirokiy_cli/src/core/simple_md5.dart';
 import 'package:shirokiy_cli/src/db/library_db.dart';
@@ -10,6 +12,8 @@ import 'package:shirokiy_cli/src/services/catalog_service.dart';
 import 'package:shirokiy_cli/src/services/cd_ldac_resolver.dart';
 import 'package:shirokiy_cli/src/services/download_service.dart';
 import 'package:shirokiy_cli/src/services/yandex_vk_service.dart';
+import 'package:shirokiy_cli/src/terminal/win_tui_input.dart';
+import 'package:shirokiy_cli/src/tui/shirokiy_tui.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -93,6 +97,45 @@ void main() {
         cd.dispose();
       } finally {
         db.close();
+        await tmp.delete(recursive: true);
+      }
+    });
+  });
+
+  group('Crash-resilience stress tests', () {
+    test('ShirokiyTui renders and handles clicks across extreme/narrow sizes without ArgumentError', () async {
+      final tmp = await Directory.systemTemp.createTemp('shirokiy_tui_stress_');
+      final ctrl = PlayerController(
+        initialProfile: LibraryProfile.cli,
+        overrideDbPath: p.join(tmp.path, 'stress.db'),
+      );
+      try {
+        final tui = ShirokiyTui(ctrl, ReplShell(ctrl));
+        const sizes = <(int, int)>[
+          (40, 8),
+          (50, 14),
+          (60, 18),
+          (73, 20),
+          (80, 24),
+          (120, 34),
+        ];
+        for (final (w, h) in sizes) {
+          for (final view in StudioStageView.values) {
+            tui.stageView = view;
+            for (final tab in StudioTab.values) {
+              tui.activeTab = tab;
+              final frame = tui.renderFrameString(w, h);
+              expect(frame, isNotEmpty);
+            }
+          }
+          await tui.dispatchEvent(
+            const TuiKeyEvent(TuiKey.mouseClick, mouseX: 10, mouseY: 6),
+          );
+          await tui.dispatchEvent(const TuiKeyEvent(TuiKey.mouseWheelDown));
+          await tui.dispatchEvent(const TuiKeyEvent(TuiKey.mouseWheelUp));
+        }
+      } finally {
+        ctrl.dispose();
         await tmp.delete(recursive: true);
       }
     });

@@ -304,6 +304,13 @@ class PlayerController {
   void _startTicker() {
     _tickTimer?.cancel();
     _tickTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      try {
+        _onTickerTick();
+      } catch (_) {}
+    });
+  }
+
+  void _onTickerTick() {
       final eng = _engine;
       if (eng == null || currentTrack == null || isResolving) return;
 
@@ -402,7 +409,6 @@ class PlayerController {
       } else {
         _eofZeroTicks = 0;
       }
-    });
   }
 
   void _guardAsyncPlay(Future<void> fut) {

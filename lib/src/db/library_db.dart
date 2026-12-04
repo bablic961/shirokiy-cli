@@ -58,6 +58,7 @@ class LibraryDb {
     final opened = dbPath == ':memory:' ? sqlite3.openInMemory() : sqlite3.open(dbPath);
     opened.execute('PRAGMA foreign_keys = ON');
     try {
+      opened.execute('PRAGMA busy_timeout = 5000');
       opened.execute('PRAGMA journal_mode = WAL');
       opened.execute('PRAGMA synchronous = NORMAL');
     } catch (_) {}

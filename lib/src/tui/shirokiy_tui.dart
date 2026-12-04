@@ -295,10 +295,15 @@ class ShirokiyTui {
       while (!_quitRequested) {
         if (standaloneWindow && !_discordWindow.isOpen) break;
 
-        final keys = <TuiKeyEvent>[
-          if (attachConsole) ..._input.pollKeys(),
-          ..._discordWindow.pollInputEvents(),
-        ];
+        List<TuiKeyEvent> keys = const [];
+        try {
+          keys = <TuiKeyEvent>[
+            if (attachConsole) ..._input.pollKeys(),
+            ..._discordWindow.pollInputEvents(),
+          ];
+        } catch (e) {
+          _toast = 'Ошибка ввода: $e';
+        }
         for (final ev in keys) {
           try {
             await _handleKey(ev);
@@ -309,30 +314,38 @@ class ShirokiyTui {
         }
         if (_quitRequested) break;
 
-        _maybeFetchLyricsForCurrent();
+        try {
+          _maybeFetchLyricsForCurrent();
+        } catch (_) {}
         if (_discordWindow.isOpen) {
-          _pushTerminalWindowFrame();
+          try {
+            _pushTerminalWindowFrame();
+          } catch (_) {}
         }
         if (attachConsole) {
-          final modalActive = _showHelpModal || _showSettingsModal;
-          final needsClear = lastView != stageView ||
-              lastModal != modalActive ||
-              lastStyle != _coverStyle ||
-              _input.windowResized;
-          _input.windowResized = false;
-          lastView = stageView;
-          lastModal = modalActive;
-          lastStyle = _coverStyle;
+          try {
+            final modalActive = _showHelpModal || _showSettingsModal;
+            final needsClear = lastView != stageView ||
+                lastModal != modalActive ||
+                lastStyle != _coverStyle ||
+                _input.windowResized;
+            _input.windowResized = false;
+            lastView = stageView;
+            lastModal = modalActive;
+            lastStyle = _coverStyle;
 
-          var frame =
-              renderFrameWithGraphics(CliConsole.width, CliConsole.height);
-          if (needsClear) {
-            final clearSeq = '${TerminalCoverRenderer.clearKittyGraphics}\x1B[2J';
-            frame = frame.startsWith('\x1B[?2026h')
-                ? '\x1B[?2026h$clearSeq${frame.substring('\x1B[?2026h'.length)}'
-                : '$clearSeq$frame';
+            var frame =
+                renderFrameWithGraphics(CliConsole.width, CliConsole.height);
+            if (needsClear) {
+              final clearSeq = '${TerminalCoverRenderer.clearKittyGraphics}\x1B[2J';
+              frame = frame.startsWith('\x1B[?2026h')
+                  ? '\x1B[?2026h$clearSeq${frame.substring('\x1B[?2026h'.length)}'
+                  : '$clearSeq$frame';
+            }
+            stdout.write(frame);
+          } catch (e) {
+            _toast = 'Сбой кадра: $e';
           }
-          stdout.write(frame);
         }
         await Future<void>.delayed(
           Duration(
@@ -1405,7 +1418,8 @@ class ShirokiyTui {
         !_showHelpModal &&
         !_showSettingsModal &&
         stageView == StudioStageView.split) {
-      final leftW = (_lastFrameW * 0.61).round().clamp(44, _lastFrameW - 30);
+      final maxLeft = max<int>(20, _lastFrameW - 30);
+      final leftW = (_lastFrameW * 0.61).round().clamp(min<int>(44, maxLeft), maxLeft);
       if (mx >= 1 && mx <= leftW && my >= _viewportListTopY && my < _lastFrameH - 5) {
         final len = _currentListLength();
         if (len > 0) {
@@ -2117,8 +2131,9 @@ class ShirokiyTui {
       }
       lines.add('${bdr('├')}${bdr('─' * (w - 2))}${bdr('┤')}');
     } else {
-      final leftW = (w * 0.61).round().clamp(44, w - 30);
-      final rightW = w - leftW - 3; // left │ right with outer │ │ = 3 chars
+      final maxLeft = max<int>(20, w - 30);
+      final leftW = (w * 0.61).round().clamp(min<int>(44, maxLeft), maxLeft);
+      final rightW = max<int>(10, w - leftW - 3); // left │ right with outer │ │ = 3 chars
 
       final leftRows = _renderLeftPane(leftW, bodyH);
       final rightRows = _renderRightPane(rightW, bodyH, startCol: leftW + 3);
@@ -2265,10 +2280,11 @@ class ShirokiyTui {
     final aspect = CliConsole.cellAspect;
     final framed = _coverFx != CoverMotionFx.slab3d;
     final pad = framed ? 2 : 0;
-    final maxArtRows = min((bodyH - 6).clamp(5, (bodyH * 0.65).round()), 24);
-    final maxArtCols = min(innerW - 8, 60);
-    final maxInnerR = max(3, maxArtRows - pad);
-    final maxInnerC = max(6, maxArtCols - pad);
+    final artMaxBound = max<int>(5, (bodyH * 0.65).round());
+    final maxArtRows = min<int>((bodyH - 6).clamp(5, artMaxBound), 24);
+    final maxArtCols = max<int>(12, min<int>(innerW - 8, 60));
+    final maxInnerR = max<int>(3, maxArtRows - pad);
+    final maxInnerC = max<int>(6, maxArtCols - pad);
     final innerRows =
         min(maxInnerR, (maxInnerC / aspect).floor()).clamp(3, maxInnerR);
     final innerCols = (innerRows * aspect).round().clamp(6, maxInnerC);
@@ -2408,8 +2424,9 @@ class ShirokiyTui {
   }
 
   List<String> _renderCinemaLyrics(int innerW, int bodyH, String Function(String) bdr) {
-    final leftW = (innerW * 0.44).round().clamp(22, innerW - 24);
-    final rightW = innerW - leftW - 1;
+    final maxLeft = max<int>(16, innerW - 24);
+    final leftW = (innerW * 0.44).round().clamp(min<int>(22, maxLeft), maxLeft);
+    final rightW = max<int>(12, innerW - leftW - 1);
     final energy = _currentEnergy();
 
     final visRows = bodyH >= 16 ? 4 : 0;

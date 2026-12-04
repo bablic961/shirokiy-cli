@@ -12,6 +12,31 @@ import 'package:shirokiy_cli/src/tui/shirokiy_tui.dart';
 const String kCliVersion = '1.0.0';
 
 Future<void> main(List<String> rawArgs) async {
+  await runZonedGuarded(
+    () => _runMain(rawArgs),
+    (Object error, StackTrace stack) {
+      _logCrash(error, stack);
+    },
+  );
+}
+
+void _logCrash(Object error, StackTrace stack) {
+  try {
+    final base = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['TEMP'] ??
+        Directory.systemTemp.path;
+    final dir = Directory('$base${Platform.pathSeparator}ShirokiyCLI');
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    final logFile = File('${dir.path}${Platform.pathSeparator}crash.log');
+    logFile.writeAsStringSync(
+      '[${DateTime.now().toIso8601String()}] UNHANDLED: $error\n$stack\n\n',
+      mode: FileMode.append,
+      flush: true,
+    );
+  } catch (_) {}
+}
+
+Future<void> _runMain(List<String> rawArgs) async {
   CliConsole.init();
 
   final parser = ArgParser()
