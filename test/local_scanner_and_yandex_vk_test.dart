@@ -11,6 +11,7 @@ import 'package:shirokiy_cli/src/db/library_db.dart';
 import 'package:shirokiy_cli/src/services/catalog_service.dart';
 import 'package:shirokiy_cli/src/services/cd_ldac_resolver.dart';
 import 'package:shirokiy_cli/src/services/download_service.dart';
+import 'package:shirokiy_cli/src/services/track_match_scorer.dart';
 import 'package:shirokiy_cli/src/services/yandex_vk_service.dart';
 import 'package:shirokiy_cli/src/terminal/win_tui_input.dart';
 import 'package:shirokiy_cli/src/tui/shirokiy_tui.dart';
@@ -138,6 +139,91 @@ void main() {
         ctrl.dispose();
         await tmp.delete(recursive: true);
       }
+    });
+  });
+
+  group('TrackMatchScorer strict matching', () {
+    const kinoTrack = RemoteTrack(
+      id: 'dz_1',
+      title: 'Группа крови',
+      artist: 'Кино',
+      durationMs: 284000,
+      sourceId: 'yt_dlp_yt',
+      pageUrl: 'ytsearch1:Кино - Группа крови',
+    );
+
+    test('rejects wrong artist even with 100% matching multi-word title', () {
+      final score = TrackMatchScorer.scoreCandidate(
+        target: kinoTrack,
+        candTitle: 'Группа крови',
+        candArtist: 'Паша Кореец',
+        candDurationMs: 284000,
+      );
+      expect(score, lessThan(0));
+    });
+
+    test('rejects huge duration mismatch (e.g. 1-hour mix or unrelated track)', () {
+      final score = TrackMatchScorer.scoreCandidate(
+        target: kinoTrack,
+        candTitle: 'Группа крови',
+        candArtist: 'Кино',
+        candDurationMs: 600000,
+      );
+      expect(score, lessThan(0));
+    });
+
+    test('accepts exact Cyrillic and Latin transliteration matches', () {
+      final sRu = TrackMatchScorer.scoreCandidate(
+        target: kinoTrack,
+        candTitle: 'Группа крови',
+        candArtist: 'Кино',
+        candDurationMs: 283000,
+      );
+      final sLat = TrackMatchScorer.scoreCandidate(
+        target: kinoTrack,
+        candTitle: 'Gruppa krovi',
+        candArtist: 'Kino',
+        candDurationMs: 284000,
+      );
+      expect(sRu, greaterThanOrEqualTo(4.0));
+      expect(sLat, greaterThanOrEqualTo(4.0));
+    });
+
+    test('rejects different multi-word song when target title is 1 word', () {
+      const oneWord = RemoteTrack(
+        id: 'dz_2',
+        title: 'Мама',
+        artist: 'Кино',
+        durationMs: 210000,
+        sourceId: 'yt_dlp_yt',
+        pageUrl: 'ytsearch1:Кино - Мама',
+      );
+      final wrong = TrackMatchScorer.scoreCandidate(
+        target: oneWord,
+        candTitle: 'Мама мы все сошли с ума',
+        candArtist: 'Кино',
+        candDurationMs: 210000,
+      );
+      expect(wrong, lessThan(0));
+    });
+
+    test('prefers original over remix/cover and accepts YouTube Artist - Title', () {
+      final orig = TrackMatchScorer.scoreCandidate(
+        target: kinoTrack,
+        candTitle: 'Кино - Группа крови (Official Audio)',
+        candArtist: 'Russian Rock Archive',
+        candDurationMs: 284000,
+        allowArtistInTitle: true,
+      );
+      final remix = TrackMatchScorer.scoreCandidate(
+        target: kinoTrack,
+        candTitle: 'Кино - Группа крови (Slowed + Reverb Remix)',
+        candArtist: 'Remix Channel',
+        candDurationMs: 284000,
+        allowArtistInTitle: true,
+      );
+      expect(orig, greaterThan(3.0));
+      expect(orig, greaterThan(remix));
     });
   });
 }

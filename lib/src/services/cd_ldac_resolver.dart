@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 
 import '../core/models.dart';
 import 'no_censure_matcher.dart';
+import 'track_match_scorer.dart';
 
 typedef CdDownloadProgress = void Function(int receivedBytes, int totalBytes);
 
@@ -581,8 +582,10 @@ class CdLdacResolver {
 
     if (!_isDeezerLosslessCooling || exhaustive) {
       final dzr = await _resolveFromDeezerLossless(
+        track: track,
         query: queries.first,
         cancelToken: cancelToken,
+        noCensure: noCensure,
       );
       if (dzr != null) {
         results.add(dzr);
@@ -1038,13 +1041,15 @@ class CdLdacResolver {
   }
 
   Future<AudioStreamInfo?> _resolveFromDeezerLossless({
+    required RemoteTrack track,
     required String query,
     CancelToken? cancelToken,
+    bool noCensure = false,
   }) async {
     try {
       final searchRes = await _fastDio.get<dynamic>(
         'https://api.deezer.com/search',
-        queryParameters: {'q': query, 'limit': 3},
+        queryParameters: {'q': query, 'limit': 8},
         cancelToken: cancelToken,
         options: Options(receiveTimeout: const Duration(seconds: 4)),
       );
@@ -1053,7 +1058,33 @@ class CdLdacResolver {
       final list = (data['data'] as List).whereType<Map>().toList();
       if (list.isEmpty) return null;
 
-      final dzId = list.first['id']?.toString().trim();
+      // Strictly verify candidate artist, title & duration before streaming!
+      Map<dynamic, dynamic>? bestMatch;
+      var bestScore = -1.0;
+      for (var i = 0; i < list.length; i++) {
+        final item = list[i];
+        final candTitle = (item['title'] ?? '').toString();
+        final candArtist = item['artist'] is Map
+            ? ((item['artist'] as Map)['name'] ?? '').toString()
+            : '';
+        final candDurMs = ((item['duration'] as num?)?.round() ?? 0) * 1000;
+        final s = TrackMatchScorer.scoreCandidate(
+          target: track,
+          candTitle: candTitle,
+          candArtist: candArtist,
+          candDurationMs: candDurMs,
+          noCensure: noCensure,
+          explicitFlag: item['explicit_lyrics'] == true,
+          rankIndex: i,
+        );
+        if (s > bestScore) {
+          bestScore = s;
+          bestMatch = item;
+        }
+      }
+      if (bestMatch == null || bestScore < 2.2) return null;
+
+      final dzId = bestMatch['id']?.toString().trim();
       if (dzId == null || dzId.isEmpty) return null;
 
       final detailRes = await _fastDio.get<dynamic>(
@@ -1231,26 +1262,6 @@ class CdLdacResolver {
     List<Map<String, dynamic>> items, {
     bool noCensure = false,
   }) {
-    final expectFull = target.durationMs == 0 || target.durationMs >= 55000;
-    final wantTitle = _normalizeTokens(target.title);
-    final wantTitleLat = _normalizeTokens(transliterateCyrillic(target.title));
-    final rawArtist = target.artist.trim();
-    final isRealArtist = rawArtist.isNotEmpty &&
-        rawArtist.toLowerCase() != 'локальный трек' &&
-        rawArtist.toLowerCase() != 'неизвестный исполнитель';
-    final wantArtistVariants = <Set<String>>[];
-    if (isRealArtist) {
-      wantArtistVariants.add(_normalizeTokens(rawArtist));
-      wantArtistVariants.add(_normalizeTokens(transliterateCyrillic(rawArtist)));
-      final aliasList = _artistAliases[rawArtist.toLowerCase()];
-      if (aliasList != null) {
-        for (final alias in aliasList) {
-          wantArtistVariants.add(_normalizeTokens(alias));
-          wantArtistVariants.add(_normalizeTokens(transliterateCyrillic(alias)));
-        }
-      }
-    }
-    final wantLower = target.title.toLowerCase();
     final scored = <({Map<String, dynamic> item, double score})>[];
 
     for (var i = 0; i < items.length && i < 15; i++) {
@@ -1258,8 +1269,6 @@ class CdLdacResolver {
       if (item['playable'] == false) continue;
 
       final durMs = _extractDurationMs(item['duration']);
-      if (expectFull && durMs > 0 && durMs < 45000) continue;
-
       final title = (item['title'] ?? '').toString();
       final artistNames = <String>[];
       if (item['artistNames'] is List) {
@@ -1277,77 +1286,20 @@ class CdLdacResolver {
         if (n != null) artistNames.add(n);
       }
       final joinedArtists = artistNames.join(' ');
-
-      final gotTitleTokens = {
-        ..._normalizeTokens(title),
-        ..._normalizeTokens(transliterateCyrillic(title)),
-      };
-      final gotAllTokens = {
-        ...gotTitleTokens,
-        ..._normalizeTokens(joinedArtists),
-        ..._normalizeTokens(transliterateCyrillic(joinedArtists)),
-      };
-
-      if (wantTitle.isEmpty) continue;
-
-      final tOrig =
-          wantTitle.where(gotAllTokens.contains).length / wantTitle.length;
-      final tLat = wantTitleLat.isEmpty
-          ? 0.0
-          : wantTitleLat.where(gotAllTokens.contains).length /
-              wantTitleLat.length;
-      final bestTitleRatio = tOrig > tLat ? tOrig : tLat;
-      if (bestTitleRatio < 0.55) continue;
-
-      var bestArtistRatio = 1.0;
-      if (wantArtistVariants.isNotEmpty) {
-        bestArtistRatio = 0.0;
-        for (final variant in wantArtistVariants) {
-          if (variant.isEmpty) continue;
-          final r = variant.where(gotAllTokens.contains).length / variant.length;
-          if (r > bestArtistRatio) bestArtistRatio = r;
-        }
-        final exactMultiWordTitle =
-            bestTitleRatio >= 0.99 && wantTitle.length >= 2;
-        if (bestArtistRatio < 0.45 && !exactMultiWordTitle) continue;
-      }
-
-      var penalty = 0.0;
-      final lowerTitle = title.toLowerCase();
-      for (final tag in [
-        'remix',
-        'slowed',
-        'sped up',
-        'speed up',
-        'karaoke',
-        'instrumental',
-        'cover',
-        'кавер',
-        'минус',
-        'live',
-      ]) {
-        if (lowerTitle.contains(tag) && !wantLower.contains(tag)) {
-          penalty += 0.45;
-        }
-      }
-
-      final rankBonus = i == 0 ? 0.15 : 0.0;
       final explicitFlag = item['explicit'] == true ||
           item['explicit_lyrics'] == true;
-      final noCensureDelta = noCensure
-          ? NoCensureMatcher.scoreAdjustment(
-              title: title,
-              artist: joinedArtists,
-              explicitFlag: explicitFlag,
-              targetQuery: target.title,
-            )
-          : 0.0;
-      final score = bestTitleRatio * 2.2 +
-          bestArtistRatio * 1.5 +
-          rankBonus +
-          noCensureDelta -
-          penalty;
-      if (score >= 1.8) {
+
+      final score = TrackMatchScorer.scoreCandidate(
+        target: target,
+        candTitle: title,
+        candArtist: joinedArtists,
+        candDurationMs: durMs,
+        allowArtistInTitle: false,
+        noCensure: noCensure,
+        explicitFlag: explicitFlag,
+        rankIndex: i,
+      );
+      if (score >= 2.2) {
         scored.add((item: item, score: score));
       }
     }
@@ -1380,34 +1332,13 @@ class CdLdacResolver {
   }
 
   bool _isStrongMatch(RemoteTrack target, String gotTitle, String gotArtist) {
-    final wantTitle = _normalizeTokens(target.title);
-    final wantArtist = _normalizeTokens(
-      target.artist == 'Локальный трек' ? '' : target.artist,
-    );
-    if (wantTitle.isEmpty) return false;
-    final gotAll = {
-      ..._normalizeTokens(gotTitle),
-      ..._normalizeTokens(gotArtist),
-      ..._normalizeTokens(transliterateCyrillic(gotTitle)),
-      ..._normalizeTokens(transliterateCyrillic(gotArtist)),
-    };
-    final wantTitleLat = _normalizeTokens(transliterateCyrillic(target.title));
-    final tOrig = wantTitle.where(gotAll.contains).length / wantTitle.length;
-    final tLat = wantTitleLat.isEmpty
-        ? 0.0
-        : wantTitleLat.where(gotAll.contains).length / wantTitleLat.length;
-    if ((tOrig > tLat ? tOrig : tLat) < 0.65) return false;
-    if (wantArtist.isNotEmpty) {
-      final wantArtistLat =
-          _normalizeTokens(transliterateCyrillic(target.artist));
-      final aOrig =
-          wantArtist.where(gotAll.contains).length / wantArtist.length;
-      final aLat = wantArtistLat.isEmpty
-          ? 0.0
-          : wantArtistLat.where(gotAll.contains).length / wantArtistLat.length;
-      if ((aOrig > aLat ? aOrig : aLat) < 0.55) return false;
-    }
-    return true;
+    return TrackMatchScorer.scoreCandidate(
+          target: target,
+          candTitle: gotTitle,
+          candArtist: gotArtist,
+          allowArtistInTitle: false,
+        ) >=
+        2.2;
   }
 
   static List<String> buildQueryVariants(
@@ -1462,14 +1393,19 @@ class CdLdacResolver {
       final combined = '$rawArtist $rawTitle'.trim();
       if (combined.isNotEmpty) variants.add(combined);
     }
-    if (cleanTitle.isNotEmpty) {
-      variants.add(cleanTitle);
-      final latTitle = transliterateCyrillic(cleanTitle);
-      if (latTitle.toLowerCase() != cleanTitle.toLowerCase()) {
-        variants.add(latTitle);
+    // Only use title-only queries when no real artist is known; searching bare
+    // titles without artist on NetEase/Monochrome frequently returns unrelated
+    // songs with the same title.
+    if (!hasArtist) {
+      if (cleanTitle.isNotEmpty) {
+        variants.add(cleanTitle);
+        final latTitle = transliterateCyrillic(cleanTitle);
+        if (latTitle.toLowerCase() != cleanTitle.toLowerCase()) {
+          variants.add(latTitle);
+        }
+      } else if (rawTitle.isNotEmpty) {
+        variants.add(rawTitle);
       }
-    } else if (rawTitle.isNotEmpty) {
-      variants.add(rawTitle);
     }
     return variants.toList();
   }
@@ -1489,17 +1425,6 @@ class CdLdacResolver {
       buf.write(mapped ?? ch);
     }
     return buf.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
-  }
-
-  static Set<String> _normalizeTokens(String text) {
-    final cleaned = text
-        .toLowerCase()
-        .replaceAll('ё', 'е')
-        .replaceAll(RegExp(r'\([^)]*\)|\[[^\]]*\]'), ' ')
-        .replaceAll(RegExp(r'[^a-zа-я0-9]+'), ' ')
-        .trim();
-    if (cleaned.isEmpty) return const {};
-    return cleaned.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toSet();
   }
 
   String? _firstString(dynamic value) {

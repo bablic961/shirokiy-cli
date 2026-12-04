@@ -7,6 +7,7 @@ import 'package:dio/dio.dart';
 import '../core/binary_locator.dart';
 import '../core/models.dart';
 import 'no_censure_matcher.dart';
+import 'track_match_scorer.dart';
 import 'yandex_vk_service.dart';
 
 class AlbumArchiveTrack {
@@ -339,22 +340,76 @@ class CatalogService {
       );
     }
 
-    final ytTarget = (track.pageUrl.contains('music.yandex.') ||
-            track.pageUrl.contains('vk.com/audio'))
-        ? 'ytsearch1:${track.artist} - ${track.title}'
-        : track.pageUrl;
+    final isDirectHttp = track.pageUrl.startsWith('http') &&
+        !track.pageUrl.contains('music.yandex.') &&
+        !track.pageUrl.contains('vk.com/audio');
+
+    if (isDirectHttp) {
+      return resolveYtDlpStream(track.pageUrl);
+    }
+
+    // For search-based tracks (Deezer/Yandex/VK/Wave/Album), fetch top 5
+    // candidates and strictly verify artist + title + duration so a wrong song
+    // or random SoundCloud beat/remix is never played.
+    final verifiedYt = await _resolveVerifiedYtDlpSearch(
+      track,
+      prefix: 'ytsearch',
+      noCensure: noCensure,
+    );
+    if (verifiedYt != null) return verifiedYt;
+
+    final verifiedSc = await _resolveVerifiedYtDlpSearch(
+      track,
+      prefix: 'scsearch',
+      noCensure: noCensure,
+    );
+    if (verifiedSc != null) return verifiedSc;
+
+    throw StateError(
+      'Точное совпадение для «${track.artist} — ${track.title}» не найдено',
+    );
+  }
+
+  Future<AudioStreamInfo?> _resolveVerifiedYtDlpSearch(
+    RemoteTrack track, {
+    required String prefix,
+    required bool noCensure,
+  }) async {
+    final binary = await CliBinaryLocator.find('yt-dlp');
+    if (binary == null) return null;
+    final query = '${track.artist} - ${track.title}'.trim();
+    if (query.isEmpty) return null;
     try {
-      return await resolveYtDlpStream(ytTarget);
-    } catch (e) {
-      // Fallback to SoundCloud when YouTube is throttled or unavailable.
-      if (!ytTarget.startsWith('scsearch')) {
-        try {
-          return await resolveYtDlpStream(
-            'scsearch1:${track.artist} - ${track.title}',
-          );
-        } catch (_) {}
+      final candidates = await _ytDlpFlat(
+        binary,
+        '${prefix}5:$query',
+        fallbackSourceId: prefix == 'scsearch' ? 'yt_dlp_sc' : 'yt_dlp_yt',
+      );
+      if (candidates.isEmpty) return null;
+
+      RemoteTrack? best;
+      var bestScore = -1.0;
+      for (var i = 0; i < candidates.length; i++) {
+        final cand = candidates[i];
+        if (!cand.pageUrl.startsWith('http')) continue;
+        final s = TrackMatchScorer.scoreCandidate(
+          target: track,
+          candTitle: cand.title,
+          candArtist: cand.artist,
+          candDurationMs: cand.durationMs,
+          allowArtistInTitle: true,
+          noCensure: noCensure,
+          rankIndex: i,
+        );
+        if (s > bestScore) {
+          bestScore = s;
+          best = cand;
+        }
       }
-      rethrow;
+      if (best == null || bestScore < 2.2) return null;
+      return await resolveYtDlpStream(best.pageUrl);
+    } catch (_) {
+      return null;
     }
   }
 
