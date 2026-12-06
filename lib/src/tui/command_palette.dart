@@ -272,16 +272,18 @@ class CommandPaletteOverlay {
           final gap = max(1, innerW - leftTxt.length - sc.length - 1);
           final full = '$leftTxt${' ' * gap}$sc ';
           itemRows.add(
-            CliConsole.bgRgb(
-              pal.pr,
-              pal.pg,
-              pal.pb,
-              CliConsole.fitVisible(full, innerW),
-              fr: 10,
-              fg: 14,
-              fb: 24,
-              isBold: true,
-            ),
+            theme == CliDesignTheme.liquidGlass
+                ? CliConsole.glassSurfaceRow(full, innerW, pal, highlighted: true)
+                : CliConsole.bgRgb(
+                    pal.pr,
+                    pal.pg,
+                    pal.pb,
+                    CliConsole.fitVisible(full, innerW),
+                    fr: 10,
+                    fg: 14,
+                    fb: 24,
+                    isBold: true,
+                  ),
           );
         } else {
           final leftTxt =
@@ -496,16 +498,18 @@ class QuickTrackFinderOverlay {
           final gap = max(1, innerW - leftTxt.length - badge.length - 1);
           final full = '$leftTxt${' ' * gap}$badge ';
           itemRows.add(
-            CliConsole.bgRgb(
-              pal.pr,
-              pal.pg,
-              pal.pb,
-              CliConsole.fitVisible(full, innerW),
-              fr: 10,
-              fg: 14,
-              fb: 24,
-              isBold: true,
-            ),
+            theme == CliDesignTheme.liquidGlass
+                ? CliConsole.glassSurfaceRow(full, innerW, pal, highlighted: true)
+                : CliConsole.bgRgb(
+                    pal.pr,
+                    pal.pg,
+                    pal.pb,
+                    CliConsole.fitVisible(full, innerW),
+                    fr: 10,
+                    fg: 14,
+                    fb: 24,
+                    isBold: true,
+                  ),
           );
         } else {
           final kindColored = switch (it.kind) {
@@ -1022,7 +1026,7 @@ int _modalHeight(int totalH, {required int preferred}) {
 
 (int, int, int) _glassFillRgb(CliPalette pal, CliDesignTheme theme) {
   return switch (theme) {
-    CliDesignTheme.liquidGlass => (15, 22, 34),
+    CliDesignTheme.liquidGlass => (14, 20, 32),
     CliDesignTheme.synthwave => (22, 10, 34),
     CliDesignTheme.oledMidnight => (5, 7, 12),
     CliDesignTheme.amberHifi => (24, 16, 10),
@@ -1037,7 +1041,10 @@ int _modalHeight(int totalH, {required int preferred}) {
 String _paintGlassBackdrop(String ansiContent, int bgR, int bgG, int bgB) {
   if (!CliConsole.ansi) return ansiContent;
   final bgSeq = '\x1B[48;2;$bgR;$bgG;${bgB}m';
-  final rebased = ansiContent.replaceAll('\x1B[0m', '\x1B[0m$bgSeq');
+  final rebased = ansiContent
+      .replaceAll('\x1B[0m', '\x1B[0m$bgSeq')
+      .replaceAll('\x1B[m', '\x1B[m$bgSeq')
+      .replaceAll('\x1B[0;', '\x1B[0;48;2;$bgR;$bgG;${bgB};');
   return '$bgSeq$rebased\x1B[0m';
 }
 
@@ -1054,6 +1061,84 @@ List<String> _buildGlassBox({
 }) {
   final innerW = max(10, modalW - 2);
   final (bgR, bgG, bgB) = _glassFillRgb(pal, theme);
+  final isGlass = theme == CliDesignTheme.liquidGlass;
+
+  if (isGlass) {
+    String edgeLeft(String s, {bool meniscus = false}) => meniscus
+        ? CliConsole.bgRgb(20, 30, 48, s, fr: 204, fg: 236, fb: 255)
+        : CliConsole.bgRgb(bgR, bgG, bgB, s, fr: 168, fg: 218, fb: 248);
+    String edgeRight(String s, {bool meniscus = false}) => meniscus
+        ? CliConsole.bgRgb(20, 30, 48, s, fr: 146, fg: 186, fb: 232)
+        : CliConsole.bgRgb(bgR, bgG, bgB, s, fr: 124, fg: 158, fb: 208);
+
+    final out = <String>[
+      _paintGlassBackdrop(
+        CliConsole.glassBorderTop(modalW, pal, title: title),
+        bgR,
+        bgG,
+        bgB,
+      ),
+    ];
+
+    final qVis = query.isEmpty
+        ? '${pal.accent('⌕ > ')}${pal.bright('█')}${pal.dim(CliConsole.truncate(placeholder, max(4, innerW - 7)))}'
+        : '${pal.accent('⌕ > ')}${pal.bright('${CliConsole.truncate(query, max(4, innerW - 6))}█', bold: true)}';
+    final inputSurface =
+        CliConsole.glassSurfaceRow(' $qVis', innerW, pal, topMeniscus: true);
+    out.add(
+      '${edgeLeft('│', meniscus: true)}$inputSurface${edgeRight('│', meniscus: true)}',
+    );
+
+    final hasChromeExtras = modalH >= 6;
+    if (hasChromeExtras) {
+      out.add(
+        _paintGlassBackdrop(
+          '${CliConsole.rgb(168, 218, 248, '├')}${CliConsole.rgb(88, 122, 164, '─' * innerW)}${CliConsole.rgb(124, 158, 208, '┤')}',
+          bgR,
+          bgG,
+          bgB,
+        ),
+      );
+    }
+
+    final reservedRows = hasChromeExtras ? 5 : 3;
+    final bodyRows = max(1, modalH - reservedRows);
+    for (var i = 0; i < bodyRows; i++) {
+      final rawRow = i < itemRows.length ? itemRows[i] : '';
+      final isPreHighlighted = rawRow.contains('\x1B[48;2;34;52;78m') &&
+          CliConsole.visibleLength(rawRow) == innerW;
+      final rowSurface = isPreHighlighted
+          ? rawRow
+          : CliConsole.glassSurfaceRow(rawRow, innerW, pal);
+      out.add('${edgeLeft('│')}$rowSurface${edgeRight('│')}');
+    }
+
+    if (hasChromeExtras) {
+      final footSurface = CliConsole.glassSurfaceRow(
+        ' ${pal.muted(CliConsole.truncate(footer, max(4, innerW - 2)))}',
+        innerW,
+        pal,
+      );
+      out.add('${edgeLeft('│')}$footSurface${edgeRight('│')}');
+    }
+
+    out.add(
+      _paintGlassBackdrop(
+        CliConsole.glassBorderBottom(modalW, pal),
+        bgR,
+        bgG,
+        bgB,
+      ),
+    );
+
+    while (out.length < modalH) {
+      out.add(
+        '${edgeLeft('│')}${CliConsole.glassSurfaceRow('', innerW, pal)}${edgeRight('│')}',
+      );
+    }
+    return out.take(modalH).toList();
+  }
+
   String bdr(String s) => pal.primary(s, bold: true);
   String bdrSoft(String s) => pal.border(s);
 

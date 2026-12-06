@@ -266,7 +266,7 @@ class CliConsole {
       }
       if (prevR != r || prevG != g || prevB != b || prevBold != isBold) {
         if (prevBold && !isBold) {
-          sb.write('\x1B[0;38;2;$r;$g;${b}m');
+          sb.write('\x1B[22;38;2;$r;$g;${b}m');
         } else {
           final prefix = isBold ? '\x1B[1;38;2;' : '\x1B[38;2;';
           sb.write('$prefix$r;$g;${b}m');
@@ -279,6 +279,10 @@ class CliConsole {
       sb.write(ch);
     }
 
+    final isLiquidGlass = pal.name == 'Liquid Glass';
+    final (unfilledR, unfilledG, unfilledB) =
+        isLiquidGlass ? (78, 94, 122) : (90, 98, 118);
+
     if (live) {
       final period = max(1, (w - 1) * 2);
       final rawPhase = w <= 1 ? 0 : (frameTick.abs() % period);
@@ -289,24 +293,40 @@ class CliConsole {
 
       for (var i = 0; i < w; i++) {
         if (i == centerIdx) {
-          writeCell(245, 250, 255, '◉', isBold: true);
+          writeCell(
+            isLiquidGlass ? 250 : 245,
+            isLiquidGlass ? 253 : 250,
+            255,
+            '◉',
+            isBold: true,
+          );
           continue;
         }
         final dist = (i - center).abs();
         final wave = 0.5 + 0.5 * sin(frameTick * 0.35 - i * 0.42);
         if (dist <= 2.5 || wave > 0.72) {
           final mix = (i / max(1, w - 1)).clamp(0.0, 1.0);
-          final r = (pal.pr + (pal.ar - pal.pr) * mix).round().clamp(0, 255);
-          final g = (pal.pg + (pal.ag - pal.pg) * mix).round().clamp(0, 255);
-          final b = (pal.pb + (pal.ab - pal.pb) * mix).round().clamp(0, 255);
+          final (r, g, b) = isLiquidGlass
+              ? _multiStopRgb(_liquidPrismBarStops, mix)
+              : (
+                  (pal.pr + (pal.ar - pal.pr) * mix).round().clamp(0, 255),
+                  (pal.pg + (pal.ag - pal.pg) * mix).round().clamp(0, 255),
+                  (pal.pb + (pal.ab - pal.pb) * mix).round().clamp(0, 255),
+                );
           writeCell(r, g, b, '━');
         } else if (dist <= 5.2 || wave > 0.42) {
-          final r = (pal.sr * 0.65 + pal.br * 0.35).round().clamp(50, 255);
-          final g = (pal.sg * 0.65 + pal.bg * 0.35).round().clamp(50, 255);
-          final b = (pal.sb * 0.65 + pal.bb * 0.35).round().clamp(60, 255);
+          final r = isLiquidGlass
+              ? 144
+              : (pal.sr * 0.65 + pal.br * 0.35).round().clamp(50, 255);
+          final g = isLiquidGlass
+              ? 182
+              : (pal.sg * 0.65 + pal.bg * 0.35).round().clamp(50, 255);
+          final b = isLiquidGlass
+              ? 234
+              : (pal.sb * 0.65 + pal.bb * 0.35).round().clamp(60, 255);
           writeCell(r, g, b, '╍');
         } else {
-          writeCell(90, 98, 118, '─');
+          writeCell(unfilledR, unfilledG, unfilledB, '─');
         }
       }
       if (_ansiEnabled) sb.write('\x1B[0m');
@@ -314,7 +334,9 @@ class CliConsole {
     }
 
     if (w == 1) {
-      return pal.bright('◉', bold: true);
+      return isLiquidGlass
+          ? rgb(250, 253, 255, '◉', isBold: true)
+          : pal.bright('◉', bold: true);
     }
 
     final ratio = durMs > 0 ? (posMs / durMs).clamp(0.0, 1.0) : 0.0;
@@ -329,28 +351,469 @@ class CliConsole {
     for (var i = 0; i < w; i++) {
       if (i < thumbIdx) {
         final t = thumbIdx <= 1 ? 1.0 : i / (thumbIdx - 1);
-        final r = (pal.pr + (pal.ar - pal.pr) * t).round().clamp(0, 255);
-        final g = (pal.pg + (pal.ag - pal.pg) * t).round().clamp(0, 255);
-        final b = (pal.pb + (pal.ab - pal.pb) * t).round().clamp(0, 255);
+        final (r, g, b) = isLiquidGlass
+            ? _multiStopRgb(_liquidPrismBarStops, t)
+            : (
+                (pal.pr + (pal.ar - pal.pr) * t).round().clamp(0, 255),
+                (pal.pg + (pal.ag - pal.pg) * t).round().clamp(0, 255),
+                (pal.pb + (pal.ab - pal.pb) * t).round().clamp(0, 255),
+              );
         writeCell(r, g, b, '━');
       } else if (i == thumbIdx) {
-        final tr = min(255, (pal.ar * 0.35 + 245 * 0.65).round());
-        final tg = min(255, (pal.ag * 0.35 + 250 * 0.65).round());
-        final tb = min(255, (pal.ab * 0.35 + 255 * 0.65).round());
+        final (tr, tg, tb) = isLiquidGlass
+            ? (250, 253, 255)
+            : (
+                min(255, (pal.ar * 0.35 + 245 * 0.65).round()),
+                min(255, (pal.ag * 0.35 + 250 * 0.65).round()),
+                min(255, (pal.ab * 0.35 + 255 * 0.65).round()),
+              );
         writeCell(tr, tg, tb, '◉', isBold: true);
       } else if (bufferedMs > 0 && i <= bufIdx) {
         final shimmer =
             0.88 + 0.28 * (0.5 + 0.5 * sin(frameTick * 0.42 - i * 0.55));
-        final r = (pal.br * shimmer + 24).round().clamp(72, 235);
-        final g = (pal.bg * shimmer + 28).round().clamp(76, 238);
-        final b = (pal.bb * shimmer + 34).round().clamp(88, 245);
+        final r = isLiquidGlass
+            ? (118 * shimmer + 32).round().clamp(90, 238)
+            : (pal.br * shimmer + 24).round().clamp(72, 235);
+        final g = isLiquidGlass
+            ? (162 * shimmer + 36).round().clamp(110, 245)
+            : (pal.bg * shimmer + 28).round().clamp(76, 238);
+        final b = isLiquidGlass
+            ? (204 * shimmer + 42).round().clamp(140, 255)
+            : (pal.bb * shimmer + 34).round().clamp(88, 245);
         writeCell(r, g, b, '╍');
       } else {
-        writeCell(90, 98, 118, '─');
+        writeCell(unfilledR, unfilledG, unfilledB, '─');
       }
     }
     if (_ansiEnabled) sb.write('\x1B[0m');
     return sb.toString();
+  }
+
+  static const List<(double, (int, int, int))> _liquidPrismBarStops = [
+    (0.00, (110, 238, 255)), // Ice-cyan
+    (0.36, (232, 246, 255)), // Pearl sheen
+    (0.72, (172, 168, 255)), // Iridescent lavender
+    (1.00, (255, 188, 170)), // Rose-amber caustic glint
+  ];
+
+  static const List<(double, (int, int, int))> _fresnelTopStops = [
+    (0.00, (240, 250, 255)), // Luminous ice-white left catchlight
+    (0.22, (148, 224, 252)), // Optical ice-cyan
+    (0.56, (110, 158, 208)), // Frosted steel-cyan rim
+    (0.84, (154, 172, 246)), // Subtle violet dispersion
+    (1.00, (188, 226, 255)), // Right cyan glint
+  ];
+
+  static const List<(double, (int, int, int))> _fresnelBottomStops = [
+    (0.00, (118, 152, 200)), // Cool steel-indigo left edge
+    (0.34, (112, 166, 214)), // Frosted glass bevel
+    (0.72, (156, 214, 248)), // Specular cyan bloom
+    (0.90, (202, 234, 255)), // Luminous right catchlight
+    (1.00, (190, 184, 246)), // Subtle lavender prism tip
+  ];
+
+  static const List<(double, (int, int, int))> _crimsonBorderStops = [
+    (0.00, (255, 134, 156)),
+    (0.45, (255, 77, 109)),
+    (1.00, (226, 60, 96)),
+  ];
+
+  static (int, int, int) _multiStopRgb(
+    List<(double, (int, int, int))> stops,
+    double t,
+  ) {
+    final k = t.clamp(0.0, 1.0);
+    for (var i = 1; i < stops.length; i++) {
+      if (k <= stops[i].$1) {
+        final (t0, c0) = stops[i - 1];
+        final (t1, c1) = stops[i];
+        final span = max(1e-6, t1 - t0);
+        final f = ((k - t0) / span).clamp(0.0, 1.0);
+        return (
+          (c0.$1 + (c1.$1 - c0.$1) * f).round().clamp(0, 255),
+          (c0.$2 + (c1.$2 - c0.$2) * f).round().clamp(0, 255),
+          (c0.$3 + (c1.$3 - c0.$3) * f).round().clamp(0, 255),
+        );
+      }
+    }
+    return stops.last.$2;
+  }
+
+  static void _writeBorderSpan(
+    StringBuffer sb,
+    String text,
+    int startCol,
+    int totalWidth,
+    CliPalette pal, {
+    required bool isTop,
+    required bool crimson,
+  }) {
+    if (text.isEmpty) return;
+    if (!_ansiEnabled) {
+      sb.write(text);
+      return;
+    }
+    if (!crimson && pal.name != 'Liquid Glass') {
+      sb.write(pal.border(text));
+      return;
+    }
+    final stops = crimson
+        ? _crimsonBorderStops
+        : (isTop ? _fresnelTopStops : _fresnelBottomStops);
+    int? prevR, prevG, prevB;
+    final denom = max(1, totalWidth - 1);
+    for (var i = 0; i < text.length; i++) {
+      final t = totalWidth <= 1 ? 0.0 : (startCol + i) / denom;
+      final (r, g, b) = _multiStopRgb(stops, t);
+      if (prevR != r || prevG != g || prevB != b) {
+        sb.write('\x1B[38;2;$r;$g;${b}m');
+        prevR = r;
+        prevG = g;
+        prevB = b;
+      }
+      sb.write(text[i]);
+    }
+    sb.write('\x1B[0m');
+  }
+
+  static String _styleBorderLabel(
+    String label,
+    CliPalette pal, {
+    required bool crimson,
+    required bool isPrimary,
+    bool isMutedFooter = false,
+  }) {
+    if (label.contains('\x1B[')) {
+      return (_ansiEnabled && !label.endsWith('\x1B[0m'))
+          ? '$label\x1B[0m'
+          : label;
+    }
+    if (crimson) {
+      return isMutedFooter ? pal.crimson(label) : pal.crimson(label, bold: isPrimary);
+    }
+    if (isMutedFooter) {
+      return pal.name == 'Liquid Glass'
+          ? rgb(150, 174, 206, label)
+          : pal.dim(label);
+    }
+    if (isPrimary) {
+      return pal.name == 'Liquid Glass'
+          ? rgb(240, 248, 255, label, isBold: true)
+          : pal.primary(label, bold: true);
+    }
+    return pal.name == 'Liquid Glass'
+        ? rgb(146, 230, 255, label)
+        : pal.accent(label);
+  }
+
+  /// Renders a Liquid Glass 2.0 top box border (`╭...╮`) with a smooth
+  /// horizontal Fresnel specular gradient (or palette/crimson border),
+  /// guaranteeing exact visible width [width].
+  static String glassBorderTop(
+    int width,
+    CliPalette pal, {
+    String? title,
+    String? rightBadge,
+    bool crimson = false,
+  }) =>
+      _glassHorizontalBorder(
+        width,
+        pal,
+        leftCap: '╭',
+        rightCap: '╮',
+        isTop: true,
+        leftLabel: title,
+        rightLabel: rightBadge,
+        crimson: crimson,
+      );
+
+  /// Renders a Liquid Glass 2.0 bottom box border (`╰...╯`) with a matching
+  /// bottom specular bevel, guaranteeing exact visible width [width].
+  static String glassBorderBottom(
+    int width,
+    CliPalette pal, {
+    String? footer,
+    bool crimson = false,
+  }) =>
+      _glassHorizontalBorder(
+        width,
+        pal,
+        leftCap: '╰',
+        rightCap: '╯',
+        isTop: false,
+        leftLabel: footer,
+        rightLabel: null,
+        crimson: crimson,
+      );
+
+  static String _glassHorizontalBorder(
+    int width,
+    CliPalette pal, {
+    required String leftCap,
+    required String rightCap,
+    required bool isTop,
+    String? leftLabel,
+    String? rightLabel,
+    required bool crimson,
+  }) {
+    if (width <= 0) return '';
+    final sb = StringBuffer();
+    if (width == 1) {
+      _writeBorderSpan(sb, leftCap, 0, 1, pal, isTop: isTop, crimson: crimson);
+      return sb.toString();
+    }
+    if (width == 2) {
+      _writeBorderSpan(
+        sb,
+        '$leftCap$rightCap',
+        0,
+        2,
+        pal,
+        isTop: isTop,
+        crimson: crimson,
+      );
+      return sb.toString();
+    }
+
+    final innerW = width - 2;
+    var left = leftLabel != null && visibleLength(leftLabel.trim()) > 0
+        ? leftLabel.trim()
+        : null;
+    var right = rightLabel != null && visibleLength(rightLabel.trim()) > 0
+        ? rightLabel.trim()
+        : null;
+
+    if (innerW < 6 || (left == null && right == null)) {
+      _writeBorderSpan(
+        sb,
+        '$leftCap${'─' * innerW}$rightCap',
+        0,
+        width,
+        pal,
+        isTop: isTop,
+        crimson: crimson,
+      );
+      return sb.toString();
+    }
+
+    if (left != null && right != null) {
+      final rVis0 = visibleLength(right);
+      if (innerW < rVis0 + 9) {
+        right = null;
+      }
+    }
+
+    if (left != null && right != null) {
+      final rVis = visibleLength(right);
+      final maxLeft = max(2, innerW - rVis - 7);
+      if (visibleLength(left) > maxLeft) {
+        left = truncateVisible(left, maxLeft);
+      }
+      final lVis = visibleLength(left);
+      final midDashes = max(1, innerW - 6 - lVis - rVis);
+
+      _writeBorderSpan(sb, '$leftCap─', 0, width, pal, isTop: isTop, crimson: crimson);
+      sb.write(' ');
+      sb.write(
+        _styleBorderLabel(
+          left,
+          pal,
+          crimson: crimson,
+          isPrimary: isTop,
+          isMutedFooter: !isTop,
+        ),
+      );
+      sb.write(' ');
+      _writeBorderSpan(
+        sb,
+        '─' * midDashes,
+        4 + lVis,
+        width,
+        pal,
+        isTop: isTop,
+        crimson: crimson,
+      );
+      sb.write(' ');
+      sb.write(
+        _styleBorderLabel(
+          right,
+          pal,
+          crimson: crimson,
+          isPrimary: false,
+        ),
+      );
+      sb.write(' ');
+      _writeBorderSpan(
+        sb,
+        '─$rightCap',
+        width - 2,
+        width,
+        pal,
+        isTop: isTop,
+        crimson: crimson,
+      );
+      return sb.toString();
+    }
+
+    if (left != null) {
+      final maxLeft = max(2, innerW - 4);
+      if (visibleLength(left) > maxLeft) {
+        left = truncateVisible(left, maxLeft);
+      }
+      final lVis = visibleLength(left);
+      final rightDashes = max(1, innerW - 3 - lVis);
+
+      _writeBorderSpan(sb, '$leftCap─', 0, width, pal, isTop: isTop, crimson: crimson);
+      sb.write(' ');
+      sb.write(
+        _styleBorderLabel(
+          left,
+          pal,
+          crimson: crimson,
+          isPrimary: isTop,
+          isMutedFooter: !isTop,
+        ),
+      );
+      sb.write(' ');
+      _writeBorderSpan(
+        sb,
+        '${'─' * rightDashes}$rightCap',
+        4 + lVis,
+        width,
+        pal,
+        isTop: isTop,
+        crimson: crimson,
+      );
+      return sb.toString();
+    }
+
+    final rb = right!;
+    final maxRight = max(2, innerW - 4);
+    final clippedRight =
+        visibleLength(rb) > maxRight ? truncateVisible(rb, maxRight) : rb;
+    final rVis = visibleLength(clippedRight);
+    final leftDashes = max(1, innerW - 3 - rVis);
+
+    _writeBorderSpan(
+      sb,
+      '$leftCap${'─' * leftDashes}',
+      0,
+      width,
+      pal,
+      isTop: isTop,
+      crimson: crimson,
+    );
+    sb.write(' ');
+    sb.write(
+      _styleBorderLabel(
+        clippedRight,
+        pal,
+        crimson: crimson,
+        isPrimary: false,
+      ),
+    );
+    sb.write(' ');
+    _writeBorderSpan(
+      sb,
+      '─$rightCap',
+      width - 2,
+      width,
+      pal,
+      isTop: isTop,
+      crimson: crimson,
+    );
+    return sb.toString();
+  }
+
+  /// Renders a frosted optical Liquid Glass capsule pill.
+  /// Inactive uses `bgRgb(24, 30, 44)`; active uses `bgRgb(54, 74, 106)`
+  /// with crisp white bold text; [prismatic] adds cyan/lavender rim accents.
+  static String glassPill(
+    String text,
+    CliPalette pal, {
+    bool active = false,
+    bool prismatic = false,
+  }) {
+    final clean = text.trim();
+    if (clean.isEmpty) return '';
+    if (!_ansiEnabled) {
+      return active ? '[$clean]' : ' $clean ';
+    }
+
+    final (bgR, bgG, bgB) = active ? (54, 74, 106) : (24, 30, 44);
+    final (fgR, fgG, fgB) = active
+        ? (255, 255, 255)
+        : (pal.name == 'Liquid Glass' ? (184, 204, 232) : (pal.pr, pal.pg, pal.pb));
+
+    if (!prismatic) {
+      return bgRgb(
+        bgR,
+        bgG,
+        bgB,
+        ' $clean ',
+        fr: fgR,
+        fg: fgG,
+        fb: fgB,
+        isBold: active,
+      );
+    }
+
+    final (lr, lg, lb) = active ? (164, 244, 255) : (116, 214, 246);
+    final (rr, rg, rb) = active ? (206, 198, 255) : (152, 162, 234);
+    final boldPrefix = active ? '1;' : '';
+    return '\x1B[38;2;$lr;$lg;$lb;48;2;$bgR;$bgG;${bgB}m▏'
+        '\x1B[${boldPrefix}38;2;$fgR;$fgG;${fgB}m$clean'
+        '\x1B[22;38;2;$rr;$rg;$rb;48;2;$bgR;$bgG;${bgB}m▕\x1B[0m';
+  }
+
+  /// Renders a frosted translucent dark-glass surface row padded/clipped
+  /// to exact visible [width] for floating docks and modal overlays.
+  static String glassSurfaceRow(
+    String content,
+    int width,
+    CliPalette pal, {
+    bool highlighted = false,
+    bool topMeniscus = false,
+  }) {
+    if (width <= 0) return '';
+    final fitted = fitVisible(content, width);
+    if (!_ansiEnabled) return fitted;
+
+    final (int bgR, int bgG, int bgB) = switch (pal.name) {
+      'Liquid Glass' => highlighted
+          ? (34, 52, 78)
+          : (topMeniscus ? (20, 30, 48) : (14, 20, 32)),
+      'OLED Midnight' => highlighted
+          ? (26, 38, 58)
+          : (topMeniscus ? (10, 14, 24) : (5, 7, 12)),
+      'Neon Synthwave' => highlighted
+          ? (48, 20, 74)
+          : (topMeniscus ? (28, 12, 44) : (20, 10, 32)),
+      'Amber Hi-Fi' => highlighted
+          ? (52, 34, 18)
+          : (topMeniscus ? (32, 20, 12) : (22, 15, 10)),
+      _ => () {
+          final scale = highlighted ? 0.24 : (topMeniscus ? 0.14 : 0.10);
+          return (
+            (pal.pr * scale).round().clamp(8, 64),
+            (pal.pg * scale).round().clamp(8, 64),
+            (pal.pb * scale).round().clamp(12, 78),
+          );
+        }(),
+    };
+    final (fgR, fgG, fgB) = highlighted
+        ? (246, 250, 255)
+        : (topMeniscus ? (230, 240, 252) : (218, 228, 244));
+    final boldPrefix = highlighted ? '1;' : '';
+    final baseSeq =
+        '\x1B[${boldPrefix}38;2;$fgR;$fgG;$fgB;48;2;$bgR;$bgG;${bgB}m';
+    final bgOnly = '48;2;$bgR;$bgG;$bgB';
+
+    final rebased = fitted
+        .replaceAll('\x1B[0m', '\x1B[0m$baseSeq')
+        .replaceAll('\x1B[m', '\x1B[m$baseSeq')
+        .replaceAll('\x1B[0;', '\x1B[0;$bgOnly;');
+    return '$baseSeq$rebased\x1B[0m';
   }
 
   static String volumeMeter(

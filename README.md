@@ -1,6 +1,6 @@
-# Shirokiy Player CLI (`shirokiy`) — v2.0.0 (Studio 4.0)
+# Shirokiy Player CLI (`shirokiy`) — v2.1.0 (Studio 4.0)
 
-Терминальный Hi-Fi аудиоплеер (**Studio 4.0 TUI + CLI + REPL**) для Windows x64 с поддержкой **CD/LDAC (FLAC/ALAC)**, **Яндекс Музыки**, **VK Музыки**, **YouTube**, **SoundCloud**, **Internet Archive**, **Радио**, **Моей волны**, **10-полосного EQ (libmpv)**, синхронных текстов (**LRCLIB**), автообнаружения локальной музыки, **5 тем оформления** и встроенного окна **Shirokiy Terminal** для стрима со звуком в Discord.
+Терминальный Hi-Fi аудиоплеер (**Studio 4.0 TUI + CLI + REPL**) для Windows x64 с поддержкой **CD/LDAC (FLAC/ALAC)**, **Яндекс Музыки**, **VK Музыки**, **YouTube**, **SoundCloud**, **Internet Archive**, **Радио**, **Моей волны**, **10-полосного EQ (libmpv)**, синхронных текстов (**LRCLIB**), автообнаружения локальной музыки, **5 тем оформления** (**Optical Liquid Glass 2.0**) и встроенного окна **Shirokiy Terminal** для стрима со звуком в Discord.
 
 ## Быстрая установка в 1 команду (Windows 10/11)
 
@@ -20,10 +20,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 
 ---
 
-## Что нового в v2.0.0 (Studio 4.0)
+## Что нового в v2.1.0 (Optical Liquid Glass 2.0)
+
+- **Optical Liquid Glass 2.0 (24-bit TrueColor ANSI)**:
+  - Зеркальные Fresnel-рамки `╭...╮` / `╰...╯` с ледяным бликом и призматическим циан-лавандовым переливом.
+  - Матовые капсулы (`glassPill`) с оптическим выделением для вкладок `1..8`, режимов Волны, областей поиска и переключения правой панели (`Текст` / `Очередь` / `Загрузки`).
+  - Полупрозрачные стеклянные поверхности (`glassSurfaceRow`) для нижнего транспорт-дока и плавающих оверлеев `Ctrl+K` / `Ctrl+F`.
+  - Призматический перелив `ice-cyan → pearl → lavender → rose-amber` в полосе прогресса и визуализаторах **Liquid Prism** / **Mirror Wave**.
+
+## Возможности Studio 4.0 (v2.0.0+)
 
 - **5 тем оформления** (`-t` / `/theme`):
-  - `glass` — оптический **Liquid Glass** (серебристый лёд + циан-индиго)
+  - `glass` — оптический **Liquid Glass 2.0** (TrueColor Fresnel-блики + матовые капсулы)
   - `synthwave` — **Neon Synthwave** (неон-маджента + циан)
   - `oled` — **OLED Midnight** (глубокий чёрный контраст)
   - `amber` — **Amber Hi-Fi** (тёплое ламповое золото)

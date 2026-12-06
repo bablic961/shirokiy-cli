@@ -3069,7 +3069,12 @@ class ShirokiyTui {
     _lastFrameH = h;
 
     final crimson = controller.qualityMode.isNoCensure;
-    String bdr(String s) => crimson ? _activePalette.crimson(s) : _activePalette.border(s);
+    final isGlass = controller.designTheme == CliDesignTheme.liquidGlass;
+    String bdr(String s) => crimson
+        ? _activePalette.crimson(s)
+        : (isGlass
+            ? CliConsole.rgb(126, 174, 218, s)
+            : _activePalette.border(s));
 
     var lines = <String>[];
 
@@ -3141,6 +3146,8 @@ class ShirokiyTui {
   }
 
   List<String> _renderMiniBar(int w, int h, String Function(String) bdr) {
+    final isGlass = controller.designTheme == CliDesignTheme.liquidGlass;
+    final crimson = controller.qualityMode.isNoCensure;
     final innerW = w - 2;
     final t = controller.currentTrack;
     final icon = (controller.isResolving || controller.isBuffering)
@@ -3154,7 +3161,8 @@ class ShirokiyTui {
             : pal.bright('${t.artist} — ${t.title}', bold: true);
 
     if (h <= 3) {
-      final topTxt = ' ${pal.primary('◈ MINI', bold: true)} $qBadge $icon $trackTxt';
+      final topTitle = '${pal.primary('◈ MINI', bold: true)} $qBadge $icon $trackTxt';
+      final topTxt = ' $topTitle';
       final midVis = _visualizer.renderLines(
         mode: _visualizerMode,
         controller: controller,
@@ -3185,7 +3193,15 @@ class ShirokiyTui {
       _seekBarWidth = barW;
       _muteBtnHitbox = (x0: 14 + barW, x1: 14 + barW + volVisLen);
       final midTxt = ' ${midVis.first} $progress $volAnsi';
-      final botTxt = ' ${pal.dim('Ctrl+K Палитра • s Сцена • Space Пауза • o Настр. • Q Выход')}';
+      const botRaw = 'Ctrl+K Палитра • s Сцена • Space Пауза • o Настр. • Q Выход';
+      final botTxt = ' ${pal.dim(botRaw)}';
+      if (isGlass) {
+        return [
+          CliConsole.glassBorderTop(w, pal, title: topTitle, crimson: crimson),
+          '${bdr('│')}${CliConsole.glassSurfaceRow(midTxt, innerW, pal, topMeniscus: true)}${bdr('│')}',
+          CliConsole.glassBorderBottom(w, pal, footer: botRaw, crimson: crimson),
+        ];
+      }
       return [
         '${bdr('╭')}${CliConsole.fitVisible(topTxt, innerW)}${bdr('╮')}',
         '${bdr('│')}${CliConsole.fitVisible(midTxt, innerW)}${bdr('│')}',
@@ -3193,8 +3209,9 @@ class ShirokiyTui {
       ];
     }
 
-    final topTxt =
-        ' ${pal.primary('◈ SHIROKIY MINI', bold: true)} $qBadge ${pal.secondary('[${controller.profile.label}]')} ${pal.muted(_visualizerMode.label)}';
+    final topTitle =
+        '${pal.primary('◈ SHIROKIY MINI', bold: true)} $qBadge ${pal.secondary('[${controller.profile.label}]')} ${pal.muted(_visualizerMode.label)}';
+    final topTxt = ' $topTitle';
     final titleLine = ' $icon $trackTxt';
     final specRows = max(0, h - 4);
     final visLines = specRows > 0
@@ -3244,7 +3261,23 @@ class ShirokiyTui {
     _volBarHitbox = (x0: volStart, x1: volStart + volBars);
 
     final seekLine = ' $playAnsi $seekPart$timeAnsi  $volIconAnsi $volMeter';
-    final botTxt = ' ${pal.dim('Ctrl+K Палитра • s Сцена • Space Пауза • n/b Трек • v Визуал • o Настр. • Q Выход')}';
+    const botRaw =
+        'Ctrl+K Палитра • s Сцена • Space Пауза • n/b Трек • v Визуал • o Настр. • Q Выход';
+    final botTxt = ' ${pal.dim(botRaw)}';
+
+    if (isGlass) {
+      final out = <String>[
+        CliConsole.glassBorderTop(w, pal, title: topTitle, crimson: crimson),
+        '${bdr('│')}${CliConsole.glassSurfaceRow(titleLine, innerW, pal, topMeniscus: true)}${bdr('│')}',
+      ];
+      for (var i = 0; i < specRows; i++) {
+        final line = i < visLines.length ? ' ${visLines[i]}' : '';
+        out.add('${bdr('│')}${CliConsole.glassSurfaceRow(line, innerW, pal)}${bdr('│')}');
+      }
+      out.add('${bdr('│')}${CliConsole.glassSurfaceRow(seekLine, innerW, pal)}${bdr('│')}');
+      out.add(CliConsole.glassBorderBottom(w, pal, footer: botRaw, crimson: crimson));
+      return out;
+    }
 
     final out = <String>[
       '${bdr('╭')}${CliConsole.fitVisible(topTxt, innerW)}${bdr('╮')}',
@@ -3260,8 +3293,11 @@ class ShirokiyTui {
   }
 
   String _renderTopHeader(int w, String Function(String) bdr) {
+    final isGlass = controller.designTheme == CliDesignTheme.liquidGlass;
+    final crimson = controller.qualityMode.isNoCensure;
     final innerW = w - 2;
-    final brand = pal.primary(' ◈ SHIROKIY STUDIO 4.0 ', bold: true);
+    final brandText = isGlass ? '◈ SHIROKIY STUDIO 4.0' : ' ◈ SHIROKIY STUDIO 4.0 ';
+    final brand = pal.primary(brandText, bold: true);
     final qBadge = CliConsole.qualityBadge(controller.qualityMode, pal);
     final prof = pal.secondary('[${controller.profile.label}]');
     final stagePlain = '[${stageView.label}]';
@@ -3274,11 +3310,45 @@ class ShirokiyTui {
         : '';
 
     final prefix = '$brand $qBadge $prof ';
-    final stageX0 = 1 + CliConsole.visibleLength(prefix);
-    _stageBadgeHitbox = (y: 0, x0: stageX0, x1: stageX0 + stagePlain.length);
-
     final leftPart = '$prefix$stageBadge $wasapi$dc ${pal.dim('•')} $thm$busy';
     final leftVis = CliConsole.visibleLength(leftPart);
+
+    if (isGlass) {
+      final stageX0 = 3 + CliConsole.visibleLength(prefix);
+      if (stageX0 + stagePlain.length <= w - 3) {
+        _stageBadgeHitbox = (y: 0, x0: stageX0, x1: stageX0 + stagePlain.length);
+      }
+
+      final kPill = CliConsole.glassPill('⌘ Ctrl+K', pal, active: true, prismatic: true);
+      final fPill = CliConsole.glassPill('⌕ Ctrl+F', pal, prismatic: true);
+      final oPill = CliConsole.glassPill('⚙', pal);
+      final kLen = CliConsole.visibleLength(kPill);
+      final fLen = CliConsole.visibleLength(fPill);
+      final oLen = CliConsole.visibleLength(oPill);
+      final rightBadge = '$kPill $fPill $oPill';
+      final rightVis = kLen + 1 + fLen + 1 + oLen;
+      final includeRight = (leftVis + rightVis + 9) <= w;
+
+      if (includeRight) {
+        final pillsStart = w - 3 - rightVis;
+        _paletteBtnHitbox = (y: 0, x0: pillsStart, x1: pillsStart + kLen);
+        final fStart = pillsStart + kLen + 1;
+        _finderBtnHitbox = (y: 0, x0: fStart, x1: fStart + fLen);
+        final oStart = fStart + fLen + 1;
+        _settingsBtnHitbox = (y: 0, x0: oStart, x1: oStart + oLen);
+      }
+
+      return CliConsole.glassBorderTop(
+        w,
+        pal,
+        title: leftPart,
+        rightBadge: includeRight ? rightBadge : null,
+        crimson: crimson,
+      );
+    }
+
+    final stageX0 = 1 + CliConsole.visibleLength(prefix);
+    _stageBadgeHitbox = (y: 0, x0: stageX0, x1: stageX0 + stagePlain.length);
 
     const kPill = '[⌘ Ctrl+K]';
     const fPill = '[⌕ Ctrl+F]';
@@ -3301,31 +3371,50 @@ class ShirokiyTui {
   }
 
   String _renderTabsRow(int w, String Function(String) bdr) {
+    final isGlass = controller.designTheme == CliDesignTheme.liquidGlass;
     final sb = StringBuffer(' ');
     var xCol = 2;
     for (final tab in StudioTab.values) {
-      final label = ' ${tab.shortLabel} ';
-      _tabHitboxes.add((x0: xCol, x1: xCol + label.length, tab: tab));
-      if (tab == activeTab) {
-        sb.write(
-          CliConsole.bgRgb(
-            pal.pr,
-            pal.pg,
-            pal.pb,
-            label,
-            fr: 12,
-            fg: 16,
-            fb: 26,
-            isBold: true,
-          ),
+      if (isGlass) {
+        final active = tab == activeTab;
+        final pill = CliConsole.glassPill(
+          tab.shortLabel,
+          pal,
+          active: active,
+          prismatic: active,
         );
+        final pillLen = CliConsole.visibleLength(pill);
+        _tabHitboxes.add((x0: xCol, x1: xCol + pillLen, tab: tab));
+        sb.write(pill);
+        sb.write(' ');
+        xCol += pillLen + 1;
       } else {
-        sb.write(pal.muted(label));
+        final label = ' ${tab.shortLabel} ';
+        _tabHitboxes.add((x0: xCol, x1: xCol + label.length, tab: tab));
+        if (tab == activeTab) {
+          sb.write(
+            CliConsole.bgRgb(
+              pal.pr,
+              pal.pg,
+              pal.pb,
+              label,
+              fr: 12,
+              fg: 16,
+              fb: 26,
+              isBold: true,
+            ),
+          );
+        } else {
+          sb.write(pal.muted(label));
+        }
+        sb.write(' ');
+        xCol += label.length + 1;
       }
-      sb.write(' ');
-      xCol += label.length + 1;
     }
-    return '${bdr('├')}${CliConsole.fitVisible(sb.toString(), w - 2)}${bdr('┤')}';
+    final inner = isGlass
+        ? CliConsole.glassSurfaceRow(sb.toString(), w - 2, pal)
+        : CliConsole.fitVisible(sb.toString(), w - 2);
+    return '${bdr('├')}$inner${bdr('┤')}';
   }
 
   // ==================== FULLSCREEN STAGE VIEWS (ZEN / CINEMA) ====================
@@ -3722,10 +3811,20 @@ class ShirokiyTui {
   }
 
   List<String> _renderWavePane(int w, int availH) {
+    final isGlass = controller.designTheme == CliDesignTheme.liquidGlass;
     final moods = [
       for (final m in WaveMood.values)
-        m == _waveMood ? pal.accent('[${m.label}]', bold: true) : pal.muted(m.label),
-    ].join('  ');
+        isGlass
+            ? CliConsole.glassPill(
+                m.label,
+                pal,
+                active: m == _waveMood,
+                prismatic: m == _waveMood,
+              )
+            : (m == _waveMood
+                ? pal.accent('[${m.label}]', bold: true)
+                : pal.muted(m.label)),
+    ].join(isGlass ? ' ' : '  ');
     final lines = <String>[
       ' ${pal.primary('МОЯ ВОЛНА', bold: true)}  $moods  ${pal.dim('(←/→ • g обновить)')}',
       pal.dim('─' * w),
@@ -3787,10 +3886,20 @@ class ShirokiyTui {
   }
 
   List<String> _renderSearchPane(int w) {
+    final isGlass = controller.designTheme == CliDesignTheme.liquidGlass;
     final scopes = [
       for (final s in SearchScope.values)
-        s == _searchScope ? pal.accent('[${s.label}]', bold: true) : pal.muted(s.label),
-    ].join('  ');
+        isGlass
+            ? CliConsole.glassPill(
+                s.label,
+                pal,
+                active: s == _searchScope,
+                prismatic: s == _searchScope,
+              )
+            : (s == _searchScope
+                ? pal.accent('[${s.label}]', bold: true)
+                : pal.muted(s.label)),
+    ].join(isGlass ? ' ' : '  ');
     final srcBadge = pal.secondary(
       '[${_searchSourceLabel(controller.searchSourceMode)}]',
       bold: true,
@@ -4245,6 +4354,7 @@ class ShirokiyTui {
         ? 'Загрузки(${_downloadsLog.length})'
         : 'Загрузки';
 
+    final isGlass = controller.designTheme == CliDesignTheme.liquidGlass;
     final compBuf = StringBuffer(' ');
     var cx = rightStartX + 1;
     final compPrefix = _queueFocused ? pal.primary('◈ ', bold: true) : pal.secondary('◈ ');
@@ -4253,6 +4363,20 @@ class ShirokiyTui {
 
     void addCompTab(CompanionPane p, String text) {
       final active = companionPane == p;
+      if (isGlass) {
+        final chip = CliConsole.glassPill(
+          text,
+          pal,
+          active: active,
+          prismatic: active && (p != CompanionPane.queue || _queueFocused),
+        );
+        final chipLen = CliConsole.visibleLength(chip);
+        _companionTabHitboxes.add((x0: cx, x1: cx + chipLen, pane: p));
+        compBuf.write(chip);
+        compBuf.write(' ');
+        cx += chipLen + 1;
+        return;
+      }
       final chip = active ? '[$text]' : text;
       _companionTabHitboxes.add((x0: cx, x1: cx + chip.length, pane: p));
       if (active) {
@@ -4280,7 +4404,9 @@ class ShirokiyTui {
       compBuf.write(pal.dim('(Tab/q)'));
     }
 
-    final compHeader = compBuf.toString();
+    final compHeader = isGlass
+        ? CliConsole.glassSurfaceRow(compBuf.toString(), w, pal)
+        : compBuf.toString();
     final compBody = _renderCompanionBody(innerW, compH);
 
     final all = <String>[
@@ -4573,9 +4699,25 @@ class ShirokiyTui {
 
     final seekLine = '$transportAnsi$seekBar$rightControlsAnsi';
 
-    final hotkeysLine =
-        ' ${pal.dim('Ctrl+K Палитра • Ctrl+F Трек • q Очередь • Space • s Сцена • T Тема • o Настр • [/] Текст • ? • Q Выход')}';
+    const hotkeysRaw =
+        'Ctrl+K Палитра • Ctrl+F Трек • q Очередь • Space • s Сцена • T Тема • o Настр • [/] Текст • ? • Q Выход';
+    final hotkeysLine = ' ${pal.dim(hotkeysRaw)}';
     final statusLine = ' ${pal.secondary(_toast)}';
+
+    if (controller.designTheme == CliDesignTheme.liquidGlass) {
+      final crimson = controller.qualityMode.isNoCensure;
+      return [
+        '${bdr('│')}${CliConsole.glassSurfaceRow(titleLine, innerW, pal, topMeniscus: true)}${bdr('│')}',
+        '${bdr('│')}${CliConsole.glassSurfaceRow(seekLine, innerW, pal)}${bdr('│')}',
+        '${bdr('│')}${CliConsole.glassSurfaceRow(statusLine, innerW, pal)}${bdr('│')}',
+        CliConsole.glassBorderBottom(
+          innerW + 2,
+          pal,
+          footer: hotkeysRaw,
+          crimson: crimson,
+        ),
+      ];
+    }
 
     return [
       '${bdr('│')}${CliConsole.fitVisible(titleLine, innerW)}${bdr('│')}',
@@ -4620,6 +4762,9 @@ class ShirokiyTui {
 
   String _highlightRow(String raw, int w, bool sel) {
     if (!sel) return ' $raw';
+    if (controller.designTheme == CliDesignTheme.liquidGlass) {
+      return CliConsole.glassSurfaceRow(' ▸ $raw', w, pal, highlighted: true);
+    }
     return CliConsole.bgRgb(
       pal.pr,
       pal.pg,

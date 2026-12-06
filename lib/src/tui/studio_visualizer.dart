@@ -206,6 +206,7 @@ class StudioVisualizer {
     PlayerController c,
     CliPalette pal,
   ) {
+    final isLiquidGlass = pal.name == 'Liquid Glass';
     final totalSubRows = h * 4;
     final midSub = totalSubRows / 2.0;
     final t = (c.positionMs / 1000.0) + _frame * 0.08;
@@ -216,6 +217,7 @@ class StudioVisualizer {
       final sb = StringBuffer();
       for (var x = 0; x < w; x++) {
         var mask = 0;
+        var dotHits = 0;
         for (var dx = 0; dx < 2; dx++) {
           final px = x * 2 + dx;
           final n = px / (w * 2);
@@ -229,14 +231,22 @@ class StudioVisualizer {
           final localDy = targetY - row * 4;
           if (localDy >= 0 && localDy < 4) {
             mask |= _brailleDots[localDy][dx];
+            dotHits++;
           }
           final mirrorY = (totalSubRows - 1 - targetY) - row * 4;
           if (mirrorY >= 0 && mirrorY < 4) {
             mask |= _brailleDots[mirrorY][dx];
+            dotHits++;
           }
         }
         final ch = String.fromCharCode(0x2800 + mask);
-        final (r, g, b) = _gradColor(pal, row / max(1, h), x / w);
+        final (r, g, b) = isLiquidGlass
+            ? _liquidPrismColor(
+                row / max(1, h),
+                x / max(1, w),
+                radialGlow: (dotHits / 4.0) * 0.28,
+              )
+            : _gradColor(pal, row / max(1, h), x / w);
         sb.write(mask == 0 ? ' ' : CliConsole.rgb(r, g, b, ch));
       }
       out.add(sb.toString());
@@ -388,17 +398,41 @@ class StudioVisualizer {
         if (topOn || botOn) {
           final ch = (topOn && botOn) ? '█' : (topOn ? '▀' : '▄');
           final radial = ((min(topDist, botDist)) / max(1.0, centerSub)).clamp(0.0, 1.0);
-          final (r0, g0, b0) = _gradColor(pal, radial, x / max(1, w - 1));
-          // Core glow toward accent/bright near center axis.
-          final coreMix = (1.0 - radial) * 0.42;
-          final r = (r0 + (pal.ar - r0) * coreMix).round().clamp(0, 255);
-          final g = (g0 + (pal.ag - g0) * coreMix).round().clamp(0, 255);
-          final b = (b0 + (pal.ab - b0) * coreMix).round().clamp(0, 255);
-          writeCell(r, g, b, ch);
+          if (pal.name == 'Liquid Glass') {
+            final coreMix = (1.0 - radial) * 0.48;
+            final (r, g, b) = _liquidPrismColor(
+              radial,
+              x / max(1, w - 1),
+              radialGlow: coreMix,
+            );
+            writeCell(r, g, b, ch);
+          } else {
+            final (r0, g0, b0) = _gradColor(pal, radial, x / max(1, w - 1));
+            // Core glow toward accent/bright near center axis.
+            final coreMix = (1.0 - radial) * 0.42;
+            final r = (r0 + (pal.ar - r0) * coreMix).round().clamp(0, 255);
+            final g = (g0 + (pal.ag - g0) * coreMix).round().clamp(0, 255);
+            final b = (b0 + (pal.ab - b0) * coreMix).round().clamp(0, 255);
+            writeCell(r, g, b, ch);
+          }
         } else if (topPeak || botPeak) {
-          writeCell(255, 228, 138, topPeak ? '▀' : '▄');
+          if (pal.name == 'Liquid Glass') {
+            final hot = peaks[x] > 0.72;
+            writeCell(
+              hot ? 255 : 242,
+              hot ? 212 : 248,
+              hot ? 196 : 255,
+              topPeak ? '▀' : '▄',
+            );
+          } else {
+            writeCell(255, 228, 138, topPeak ? '▀' : '▄');
+          }
         } else if (((row * 2 + 1.0) - centerSub).abs() < 1.05) {
-          writeCell(pal.br, pal.bg, pal.bb, '─');
+          if (pal.name == 'Liquid Glass') {
+            writeCell(118, 168, 216, '─');
+          } else {
+            writeCell(pal.br, pal.bg, pal.bb, '─');
+          }
         } else {
           if (prevR != null) {
             sb.write('\x1B[0m');
@@ -526,6 +560,44 @@ class StudioVisualizer {
       out.add(sb.toString());
     }
     return out;
+  }
+
+  static const List<(double, (int, int, int))> _liquidPrismStops = [
+    (0.00, (118, 240, 255)), // Luminous ice-cyan refraction
+    (0.34, (234, 246, 255)), // Specular pearl crest
+    (0.68, (164, 168, 255)), // Iridescent lavender dispersion
+    (1.00, (255, 188, 174)), // Warm rose-amber caustic
+  ];
+
+  (int, int, int) _liquidPrismColor(
+    double yNorm,
+    double xNorm, {
+    double radialGlow = 0.0,
+  }) {
+    final caustic =
+        0.5 + 0.5 * sin(_frame * 0.085 + xNorm * 4.8 - yNorm * 2.4);
+    final phase = (xNorm * 0.58 + yNorm * 0.28 + caustic * 0.24).clamp(0.0, 1.0);
+    var r = 164;
+    var g = 216;
+    var b = 255;
+    for (var i = 1; i < _liquidPrismStops.length; i++) {
+      if (phase <= _liquidPrismStops[i].$1) {
+        final (t0, c0) = _liquidPrismStops[i - 1];
+        final (t1, c1) = _liquidPrismStops[i];
+        final f = ((phase - t0) / max(1e-6, t1 - t0)).clamp(0.0, 1.0);
+        r = (c0.$1 + (c1.$1 - c0.$1) * f).round().clamp(0, 255);
+        g = (c0.$2 + (c1.$2 - c0.$2) * f).round().clamp(0, 255);
+        b = (c0.$3 + (c1.$3 - c0.$3) * f).round().clamp(0, 255);
+        break;
+      }
+    }
+    if (radialGlow > 0.01) {
+      final k = radialGlow.clamp(0.0, 0.75);
+      r = (r + (246 - r) * k).round().clamp(0, 255);
+      g = (g + (251 - g) * k).round().clamp(0, 255);
+      b = (b + (255 - b) * k).round().clamp(0, 255);
+    }
+    return (r, g, b);
   }
 
   (int, int, int) _gradColor(CliPalette pal, double yNorm, double xNorm) {

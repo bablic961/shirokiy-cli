@@ -27,7 +27,7 @@ enum _ActiveListContext {
 class ReplShell {
   ReplShell(this.controller, {this.jsonOutput = false});
 
-  static const String cliVersion = '2.0.0';
+  static const String cliVersion = '2.1.0';
 
   final PlayerController controller;
   final bool jsonOutput;

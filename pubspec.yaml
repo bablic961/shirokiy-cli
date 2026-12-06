@@ -1,6 +1,6 @@
 name: shirokiy_cli
 description: Full-featured terminal music player (CLI + interactive REPL) for Shirokiy Player.
-version: 2.0.0
+version: 2.1.0
 publish_to: 'none'
 
 environment:

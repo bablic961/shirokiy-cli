@@ -10,7 +10,7 @@ import 'package:shirokiy_cli/src/terminal/win_console.dart';
 import 'package:shirokiy_cli/src/terminal/win_tui_input.dart';
 import 'package:shirokiy_cli/src/tui/shirokiy_tui.dart';
 
-const String kCliVersion = '2.0.0';
+const String kCliVersion = '2.1.0';
 
 Future<void> main(List<String> rawArgs) async {
   await runZonedGuarded(

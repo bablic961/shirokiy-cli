@@ -1015,7 +1015,7 @@ void main() {
         ]);
 
         final verJson = results[0];
-        expect(verJson['version'], '2.0.0');
+        expect(verJson['version'], '2.1.0');
 
         final statsJson = results[1];
         expect(statsJson['totalPlays'], 1);
@@ -1297,6 +1297,248 @@ void main() {
         const TuiKeyEvent(TuiKey.mouseClick, mouseX: 35, mouseY: 31, mouseButton: 1),
       );
       expect(controller.positionMs, greaterThan(0));
+    });
+  });
+
+  group('Optical Liquid Glass 2.0 (v2.1.0) CLI primitives & TUI verification', () {
+    test('glassBorderTop, glassBorderBottom, glassPill, and glassSurfaceRow preserve width invariants & ANSI safety', () {
+      const glassPal = CliPalette.liquidGlass;
+      final palettes = [
+        glassPal,
+        CliPalette.synthwave,
+        CliPalette.oledMidnight,
+        CliPalette.amberHifi,
+        CliPalette.fromAccentRgb(64, 196, 255),
+      ];
+
+      for (final pal in palettes) {
+        for (final w in const [1, 2, 6, 12, 36, 80, 120]) {
+          final topPlain = CliConsole.glassBorderTop(w, pal);
+          expect(
+            CliConsole.visibleLength(topPlain),
+            w,
+            reason: '${pal.name} topPlain w=$w',
+          );
+
+          final topTitled = CliConsole.glassBorderTop(
+            w,
+            pal,
+            title: '◈ SHIROKIY STUDIO 4.0',
+            rightBadge: '2.1.0 · GLASS',
+          );
+          expect(
+            CliConsole.visibleLength(topTitled),
+            w,
+            reason: '${pal.name} topTitled w=$w',
+          );
+
+          final topCrimson = CliConsole.glassBorderTop(
+            w,
+            pal,
+            title: 'ALERT',
+            crimson: true,
+          );
+          expect(
+            CliConsole.visibleLength(topCrimson),
+            w,
+            reason: '${pal.name} topCrimson w=$w',
+          );
+
+          final botPlain = CliConsole.glassBorderBottom(w, pal);
+          expect(
+            CliConsole.visibleLength(botPlain),
+            w,
+            reason: '${pal.name} botPlain w=$w',
+          );
+
+          final botFooter = CliConsole.glassBorderBottom(
+            w,
+            pal,
+            footer: 'Ctrl+K палитра • Space play/pause',
+          );
+          expect(
+            CliConsole.visibleLength(botFooter),
+            w,
+            reason: '${pal.name} botFooter w=$w',
+          );
+
+          if (w >= 4) {
+            final sTop = _stripAnsi(topTitled);
+            final sBot = _stripAnsi(botFooter);
+            expect(sTop.startsWith('╭'), isTrue);
+            expect(sTop.endsWith('╮'), isTrue);
+            expect(sBot.startsWith('╰'), isTrue);
+            expect(sBot.endsWith('╯'), isTrue);
+          }
+
+          final surface = CliConsole.glassSurfaceRow(
+            '▶ ${CliConsole.rgb(120, 230, 255, 'Instant Crush')} — Daft Punk',
+            w,
+            pal,
+          );
+          expect(
+            CliConsole.visibleLength(surface),
+            w,
+            reason: '${pal.name} surface w=$w',
+          );
+          final surfaceHl = CliConsole.glassSurfaceRow(
+            '▸ [Тема] Liquid Glass 2.0',
+            w,
+            pal,
+            highlighted: true,
+            topMeniscus: true,
+          );
+          expect(
+            CliConsole.visibleLength(surfaceHl),
+            w,
+            reason: '${pal.name} surfaceHl w=$w',
+          );
+        }
+      }
+
+      // Fresnel multi-stop ANSI TrueColor check on Liquid Glass borders.
+      final fresnelTop = CliConsole.glassBorderTop(
+        40,
+        glassPal,
+        title: 'GLASS',
+        rightBadge: 'V2',
+      );
+      expect(fresnelTop, contains('\x1B[38;2;240;250;255m'));
+      expect(fresnelTop, endsWith('\x1B[0m'));
+      expect(_stripAnsi(fresnelTop), endsWith('╮'));
+
+      // glassPill variants & empty safety.
+      expect(CliConsole.glassPill('   ', glassPal), isEmpty);
+      final pillInactive = CliConsole.glassPill('Волна', glassPal);
+      expect(_stripAnsi(pillInactive), ' Волна ');
+      expect(pillInactive, contains('48;2;24;30;44m'));
+      expect(pillInactive, endsWith('\x1B[0m'));
+
+      final pillActive = CliConsole.glassPill('Поиск', glassPal, active: true);
+      expect(_stripAnsi(pillActive), ' Поиск ');
+      expect(pillActive, contains('48;2;54;74;106m'));
+      expect(pillActive, endsWith('\x1B[0m'));
+
+      final pillPrismatic = CliConsole.glassPill(
+        'Плеер',
+        glassPal,
+        active: true,
+        prismatic: true,
+      );
+      expect(_stripAnsi(pillPrismatic), '▏Плеер▕');
+      expect(pillPrismatic, contains('48;2;54;74;106m'));
+      expect(pillPrismatic, endsWith('\x1B[0m'));
+
+      // Liquid Glass iridescent progress bar retains exact width and prismatic thumb.
+      final prismBar = CliConsole.gradientProgressBar(
+        50000,
+        100000,
+        glassPal,
+        width: 32,
+        bufferedMs: 25000,
+        frameTick: 2,
+      );
+      expect(CliConsole.visibleLength(prismBar), 32);
+      expect(_stripAnsi(prismBar), contains('◉'));
+      expect(prismBar, contains('250;253;255m'));
+    });
+
+    test('ShirokiyTui Liquid Glass renders cleanly at 120x34 and 60x10 with overlays and preserves Settings title', () async {
+      final controller = PlayerController(
+        initialProfile: LibraryProfile.cli,
+        overrideDbPath: ':memory:',
+      );
+      addTearDown(controller.dispose);
+      controller.setTheme(CliDesignTheme.liquidGlass);
+      controller.queue.add(
+        Track(
+          id: 'lg_cli_1',
+          title: 'Tahoe Prism',
+          artist: 'Kavinsky',
+          album: 'Optical 2.0',
+          filePath: r'C:\nonexistent\tahoe_prism.flac',
+          durationMs: 210000,
+          bitrateKbps: 1411,
+          addedAt: DateTime(2026),
+        ),
+      );
+      controller.currentIndex = 0;
+      controller.positionMs = 70000;
+      controller.durationMs = 210000;
+      controller.isPlaying = true;
+
+      final tui = ShirokiyTui(controller, ReplShell(controller));
+
+      // Main 120x34 & 60x10 frames in Liquid Glass.
+      final f120 = tui.renderFrameString(120, 34);
+      _assertFrameGeometry(
+        f120,
+        expectedWidth: 120,
+        expectedHeight: 34,
+        reason: 'Liquid Glass v2.1.0 120x34',
+      );
+      expect(f120, contains('Liquid Glass'));
+      expect(f120, contains('\x1B[38;2;240;250;255m'));
+      expect(f120, contains('48;2;54;74;106m'));
+
+      final f60 = tui.renderFrameString(60, 10);
+      _assertFrameGeometry(
+        f60,
+        expectedWidth: 60,
+        expectedHeight: 10,
+        reason: 'Liquid Glass v2.1.0 60x10',
+      );
+
+      // Settings modal ('o') preserves studio title.
+      await tui.dispatchEvent(const TuiKeyEvent(TuiKey.char, char: 'o'));
+      final settingsFrame = tui.renderFrameString(120, 34);
+      _assertFrameGeometry(
+        settingsFrame,
+        expectedWidth: 120,
+        expectedHeight: 34,
+        reason: 'Liquid Glass Settings 120x34',
+      );
+      expect(settingsFrame, contains('НАСТРОЙКИ SHIROKIY STUDIO 4.0'));
+      await tui.dispatchEvent(const TuiKeyEvent(TuiKey.escape));
+
+      // Ctrl+K & Ctrl+F overlays in Liquid Glass preserve outer frame geometry.
+      await tui.dispatchEvent(const TuiKeyEvent(TuiKey.ctrlK));
+      final palette120 = tui.renderFrameString(120, 34);
+      _assertFrameGeometry(
+        palette120,
+        expectedWidth: 120,
+        expectedHeight: 34,
+        reason: 'Liquid Glass Ctrl+K 120x34',
+      );
+      expect(palette120, contains('COMMAND PALETTE'));
+      await tui.dispatchEvent(const TuiKeyEvent(TuiKey.escape));
+
+      await tui.dispatchEvent(const TuiKeyEvent(TuiKey.ctrlF));
+      final finder120 = tui.renderFrameString(120, 34);
+      _assertFrameGeometry(
+        finder120,
+        expectedWidth: 120,
+        expectedHeight: 34,
+        reason: 'Liquid Glass Ctrl+F 120x34',
+      );
+      expect(finder120, contains('QUICK TRACK FINDER'));
+      await tui.dispatchEvent(const TuiKeyEvent(TuiKey.escape));
+
+      // Visualizer optical modes under Liquid Glass palette fit cleanly.
+      final viz = StudioVisualizer();
+      for (final mode in const [VisualizerMode.liquidPrism, VisualizerMode.mirrorWave]) {
+        final lines = viz.renderLines(
+          mode: mode,
+          controller: controller,
+          pal: CliPalette.liquidGlass,
+          innerWidth: 56,
+          rows: 10,
+        );
+        expect(lines.length, 10);
+        for (final line in lines) {
+          expect(CliConsole.visibleLength(line), lessThanOrEqualTo(56));
+        }
+      }
     });
   });
 }
