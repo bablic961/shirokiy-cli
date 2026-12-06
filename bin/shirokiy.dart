@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
@@ -9,7 +10,7 @@ import 'package:shirokiy_cli/src/terminal/win_console.dart';
 import 'package:shirokiy_cli/src/terminal/win_tui_input.dart';
 import 'package:shirokiy_cli/src/tui/shirokiy_tui.dart';
 
-const String kCliVersion = '1.0.0';
+const String kCliVersion = '2.0.0';
 
 Future<void> main(List<String> rawArgs) async {
   await runZonedGuarded(
@@ -39,7 +40,7 @@ void _logCrash(Object error, StackTrace stack) {
 Future<void> _runMain(List<String> rawArgs) async {
   CliConsole.init();
 
-  final parser = ArgParser()
+  final parser = ArgParser(allowTrailingOptions: false)
     ..addFlag('help', abbr: 'h', negatable: false, help: 'Показать справку.')
     ..addFlag('version', abbr: 'v', negatable: false, help: 'Версия Shirokiy CLI.')
     ..addOption(
@@ -56,12 +57,17 @@ Future<void> _runMain(List<String> rawArgs) async {
     ..addOption(
       'theme',
       abbr: 't',
-      help: 'Тема интерфейса: glass или synthwave.',
+      help: 'Тема интерфейса: glass, synthwave, oled, amber, chameleon.',
     )
     ..addFlag(
       'repl',
       negatable: false,
-      help: 'Классический построчный режим REPL вместо Studio TUI.',
+      help: 'Классический построчный режим REPL вместо Studio 4.0 TUI.',
+    )
+    ..addFlag(
+      'json',
+      negatable: false,
+      help: 'Вывод результатов команд в машиночитаемом формате JSON.',
     )
     ..addFlag(
       'terminal',
@@ -84,8 +90,20 @@ Future<void> _runMain(List<String> rawArgs) async {
     return;
   }
 
+  final jsonOutput = parsed['json'] == true;
+
   if (parsed['version'] == true) {
-    stdout.writeln('shirokiy CLI v$kCliVersion (Shirokiy Player Terminal Studio)');
+    if (jsonOutput) {
+      stdout.writeln(
+        jsonEncode({
+          'name': 'shirokiy_cli',
+          'version': kCliVersion,
+          'edition': 'Studio 4.0',
+        }),
+      );
+    } else {
+      stdout.writeln('shirokiy CLI v$kCliVersion (Shirokiy Player Studio 4.0)');
+    }
     return;
   }
 
@@ -106,7 +124,7 @@ Future<void> _runMain(List<String> rawArgs) async {
     overrideQuality: quality,
     overrideTheme: themeOpt,
   );
-  final shell = ReplShell(controller);
+  final shell = ReplShell(controller, jsonOutput: jsonOutput);
 
   try {
     final rest = parsed.rest;
@@ -128,14 +146,23 @@ Future<void> _runMain(List<String> rawArgs) async {
     }
 
     // One-shot CLI command mode (`shirokiy search "..."`, `shirokiy play "..."`, etc.)
-    final cmdLine = rest.map((a) => a.contains(' ') ? '"$a"' : a).join(' ');
+    final cmdLine = rest
+        .map((a) => (a.isEmpty || a.contains(' ') || a.contains('\t')) ? '"$a"' : a)
+        .join(' ');
     await shell.executeLine(cmdLine);
 
-    // If the one-shot command started playback (e.g. `shirokiy play "..."` or
-    // `shirokiy wave`), keep playing cleanly until queue ends or Ctrl+C!
-    final sub = rest.first.toLowerCase();
-    if ((sub == 'play' || sub == 'p' || sub == 'wave') &&
-        controller.isPlaying &&
+    // If the one-shot command started playback (e.g. `shirokiy play "..."`,
+    // `shirokiy wave`, or `shirokiy resume`), keep playing cleanly until queue
+    // ends or the user stops/quits.
+    final rawSub = rest.first.toLowerCase();
+    final sub = rawSub.startsWith('/') ? rawSub.substring(1) : rawSub;
+    if (!jsonOutput &&
+        (sub == 'play' ||
+            sub == 'p' ||
+            sub == 'wave' ||
+            sub == 'resume' ||
+            sub == 'r') &&
+        (controller.isPlaying || controller.isResolving) &&
         controller.currentTrack != null) {
       await _waitForOneShotPlayback(controller, shell);
     }
@@ -149,9 +176,6 @@ Future<void> _waitForOneShotPlayback(
   ReplShell shell,
 ) async {
   final pal = shell.pal;
-  stdout.writeln(
-    pal.dim('Воспроизведение активно. Нажмите Ctrl+C чтобы остановить и выйти.'),
-  );
   final completer = Completer<void>();
   late final StreamSubscription<ProcessSignal> sigSub;
   sigSub = ProcessSignal.sigint.watch().listen((_) {
@@ -159,51 +183,169 @@ Future<void> _waitForOneShotPlayback(
     if (!completer.isCompleted) completer.complete();
   });
 
-  final poll = Timer.periodic(const Duration(seconds: 2), (_) {
-    if (!controller.isPlaying && !controller.isResolving) {
-      if (!completer.isCompleted) completer.complete();
-      return;
-    }
-    final bar = CliConsole.progressBar(
+  WinTuiInput? input;
+  var rawAttached = false;
+  if (WinTuiInput.isInteractiveTty) {
+    input = WinTuiInput();
+    rawAttached = input.attach();
+  }
+
+  Timer? poll;
+  var manuallyPaused = false;
+  var tick = 0;
+
+  void finish() {
+    if (!completer.isCompleted) completer.complete();
+  }
+
+  String buildStatusLine() {
+    final maxW = (CliConsole.width - 2).clamp(48, 112);
+    final t = controller.currentTrack;
+    final spin = (controller.isResolving || controller.isBuffering)
+        ? '${pal.warn(CliConsole.spinnerFrame(tick))} '
+        : '';
+    final icon = controller.isPlaying ? pal.ok('▶') : pal.warn('⏸');
+    final timePart = controller.isLiveStream
+        ? pal.ok('LIVE')
+        : '${pal.bright(formatDurationMs(controller.positionMs))}/${pal.muted(formatDurationMs(controller.durationMs))}';
+    final meter = CliConsole.volumeMeter(
+      controller.volume,
+      pal,
+      muted: controller.isMuted,
+      bars: 6,
+    );
+    final fixedW = CliConsole.visibleLength('$spin$icon  $timePart  $meter');
+    final barW = (maxW - fixedW - 2).clamp(12, 36);
+    final bar = CliConsole.gradientProgressBar(
       controller.positionMs,
       controller.durationMs,
       pal,
-      width: 24,
+      width: barW,
+      bufferedMs: controller.bufferedMs,
+      live: controller.isLiveStream,
+      frameTick: tick,
     );
-    stdout.write(
-      '\r  $bar ${formatDurationMs(controller.positionMs)} / ${formatDurationMs(controller.durationMs)}  ',
-    );
-  });
+    if (t != null) {
+      final stateGlyph = controller.isPlaying ? '▶' : '⏸';
+      CliConsole.setWindowTitle('$stateGlyph ${t.artist} — ${t.title} • Shirokiy CLI');
+    }
+    return CliConsole.fitVisible(' $spin$icon $bar $timePart  $meter', maxW);
+  }
 
-  await completer.future;
-  stdout.writeln();
-  poll.cancel();
-  await sigSub.cancel();
+  try {
+    if (rawAttached && input != null) {
+      stdout.writeln(
+        pal.dim(
+          '  Управление: Space пауза • n/b трек • ←/→ ±5с • +/- громк. • m mute • q/Ctrl+C выход',
+        ),
+      );
+      stdout.write('\r${buildStatusLine()}');
+
+      poll = Timer.periodic(const Duration(milliseconds: 120), (_) {
+        tick++;
+        final events = <TuiKeyEvent>[
+          ...input!.pollKeys(),
+          if (controller.globalMediaKeys) ...input.pollGlobalMediaKeys(),
+        ];
+
+        for (final ev in events) {
+          final normChar = ev.char != null
+              ? WinTuiInput.normalizeHotkeyRuToEn(ev.char!)
+              : null;
+          if (ev.key == TuiKey.ctrlC ||
+              ev.key == TuiKey.escape ||
+              ev.key == TuiKey.mediaStop ||
+              normChar == 'q' ||
+              normChar == 'Q') {
+            controller.stop();
+            finish();
+            return;
+          }
+          if (ev.key == TuiKey.mediaPlayPause || normChar == ' ') {
+            controller.togglePlayPause();
+            manuallyPaused = !controller.isPlaying && controller.currentTrack != null;
+          } else if (ev.key == TuiKey.mediaNext ||
+              normChar == 'n' ||
+              normChar == 'N') {
+            manuallyPaused = false;
+            unawaited(controller.next().catchError((Object _) {}));
+          } else if (ev.key == TuiKey.mediaPrev ||
+              normChar == 'b' ||
+              normChar == 'B') {
+            manuallyPaused = false;
+            unawaited(controller.previous().catchError((Object _) {}));
+          } else if (ev.key == TuiKey.left) {
+            controller.seekMs(controller.positionMs - 5000);
+          } else if (ev.key == TuiKey.right) {
+            controller.seekMs(controller.positionMs + 5000);
+          } else if (normChar == '+' || normChar == '=') {
+            controller.setVolume(controller.volume + 0.05);
+          } else if (normChar == '-' || normChar == '_') {
+            controller.setVolume(controller.volume - 0.05);
+          } else if (normChar == 'm' || normChar == 'M') {
+            controller.toggleMute();
+          }
+        }
+
+        if (controller.isPlaying) {
+          manuallyPaused = false;
+        }
+        if (controller.currentTrack == null ||
+            (!manuallyPaused &&
+                !controller.isPlaying &&
+                !controller.isResolving)) {
+          finish();
+          return;
+        }
+
+        stdout.write('\r${buildStatusLine()}');
+      });
+    } else {
+      stdout.writeln(
+        pal.dim('Воспроизведение активно. Нажмите Ctrl+C чтобы остановить и выйти.'),
+      );
+      poll = Timer.periodic(const Duration(seconds: 2), (_) {
+        tick++;
+        if (!controller.isPlaying && !controller.isResolving) {
+          finish();
+          return;
+        }
+        stdout.write('\r${buildStatusLine()}');
+      });
+    }
+
+    await completer.future;
+  } finally {
+    poll?.cancel();
+    input?.detach();
+    await sigSub.cancel();
+    stdout.writeln();
+  }
 }
 
 void _printTopHelp(ArgParser parser) {
   stdout.writeln('''
-SHIROKIY CLI v$kCliVersion — Терминальный музыкальный плеер (cmd.exe & PowerShell)
+SHIROKIY CLI v$kCliVersion (Studio 4.0) — Терминальный музыкальный плеер (cmd.exe & PowerShell)
 
 Использование:
-  shirokiy [флаги]                 Запуск интерактивного Studio TUI (или REPL при --repl)
+  shirokiy [флаги]                 Запуск интерактивного Studio 4.0 TUI (или REPL при --repl)
   shirokiy <команда> [аргументы]   Разовый запуск команды в терминале
 
 Флаги:
 ${parser.usage}
 
 Примеры:
+  shirokiy                                      Интерактивный Studio 4.0 TUI (Ctrl+K палитра, Ctrl+F поиск, мышь)
   shirokiy --terminal                           Собственный «Shirokiy Terminal» (звук при стриме в Discord)
-  shirokiy                                      Интерактивный Studio TUI (8 вкладок, обложки, радио, настройки)
   shirokiy --discord                            То же, что --terminal / открытие окна «Shirokiy Terminal»
   shirokiy --repl                               Классический построчный REPL (/команды)
-  shirokiy -p personal -t synthwave             Запуск с профилем Personal и темой Synthwave
-  shirokiy -q nocensure play "KSB muzic Отчим"  Играть удалённый/без цензуры трек
-  shirokiy -q nocensure artist "KSB muzic"      Карточка артиста с удалёнными альбомами
-  shirokiy search "Daft Punk"                   Поиск треков
-  shirokiy wave                                 Запустить Мою волну
-  shirokiy download "Кишлак"                    Скачать трек в CD (LDAC) -> 320k
-  shirokiy stats                                Статистика прослушиваний
-  shirokiy eq list                              Список 30 пресетов эквалайзера
+  shirokiy -p personal -t chameleon             Профиль Personal + динамическая тема из обложки трека
+  shirokiy -q nocensure play "KSB muzic Отчим"  Играть с живым управлением (Space, n/b, ←/→, +/-, m, q)
+  shirokiy resume                               Продолжить прошлую сохранённую сессию
+  shirokiy doctor                               Проверка DLL, утилит, БД, аудиоустройств и терминала
+  shirokiy --json stats                         Статистика прослушиваний в JSON
+  shirokiy export-playlist 1 mix.m3u8           Экспорт плейлиста в M3U8 или JSON
+  shirokiy import-playlist mix.m3u8 "Mix"       Импорт плейлиста из M3U8/JSON
+  shirokiy update                               Проверить обновления на GitHub (--apply для установки)
 ''');
 }

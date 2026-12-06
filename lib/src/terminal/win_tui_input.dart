@@ -42,12 +42,16 @@ typedef _ReadConsoleInput = int Function(
   int nLength,
   Pointer<Uint32> lpNumberOfEventsRead,
 );
+typedef _GetAsyncKeyStateNative = Int16 Function(Int32 vKey);
+typedef _GetAsyncKeyState = int Function(int vKey);
 
 enum TuiKey {
   up,
   down,
   left,
   right,
+  home,
+  end,
   pageUp,
   pageDown,
   enter,
@@ -56,6 +60,14 @@ enum TuiKey {
   tab,
   delete,
   ctrlC,
+  ctrlK,
+  ctrlF,
+  ctrlP,
+  ctrlL,
+  mediaPlayPause,
+  mediaNext,
+  mediaPrev,
+  mediaStop,
   f1,
   f2,
   f3,
@@ -138,6 +150,18 @@ class WinTuiInput {
   _GetNumEvents? _getNumEvents;
   _ReadConsoleInput? _readInput;
   _SetConsoleMode? _setMode;
+  _GetAsyncKeyState? _getAsyncKeyState;
+  bool _globalMediaInitFailed = false;
+  bool _globalMediaPrimed = false;
+  final Map<int, bool> _globalMediaDown = {};
+  final Map<int, DateTime> _lastConsoleMediaAt = {};
+
+  static const List<(int, TuiKey)> _mediaVkMappings = [
+    (0xB3, TuiKey.mediaPlayPause),
+    (0xB0, TuiKey.mediaNext),
+    (0xB1, TuiKey.mediaPrev),
+    (0xB2, TuiKey.mediaStop),
+  ];
 
   bool attach() {
     if (!Platform.isWindows) return false;
@@ -255,10 +279,27 @@ class WinTuiInput {
           final vk = byteData.getUint16(10, Endian.little);
           final uChar = byteData.getUint16(14, Endian.little);
           final ctrlState = byteData.getUint32(16, Endian.little);
-          final ctrlPressed = (ctrlState & 0x000C) != 0;
+          final altPressed = (ctrlState & 0x0003) != 0;
+          final ctrlPressed = !altPressed && (ctrlState & 0x000C) != 0;
 
           if (uChar == 3 || (ctrlPressed && vk == 0x43)) {
             events.add(const TuiKeyEvent(TuiKey.ctrlC));
+            continue;
+          }
+          if (uChar == 11 || (ctrlPressed && vk == 0x4B)) {
+            events.add(const TuiKeyEvent(TuiKey.ctrlK));
+            continue;
+          }
+          if (uChar == 6 || (ctrlPressed && vk == 0x46)) {
+            events.add(const TuiKeyEvent(TuiKey.ctrlF));
+            continue;
+          }
+          if (uChar == 16 || (ctrlPressed && vk == 0x50)) {
+            events.add(const TuiKeyEvent(TuiKey.ctrlP));
+            continue;
+          }
+          if (uChar == 12 || (ctrlPressed && vk == 0x4C)) {
+            events.add(const TuiKeyEvent(TuiKey.ctrlL));
             continue;
           }
 
@@ -267,6 +308,8 @@ class WinTuiInput {
             0x28 => const TuiKeyEvent(TuiKey.down),
             0x25 => const TuiKeyEvent(TuiKey.left),
             0x27 => const TuiKeyEvent(TuiKey.right),
+            0x24 => const TuiKeyEvent(TuiKey.home),
+            0x23 => const TuiKeyEvent(TuiKey.end),
             0x21 => const TuiKeyEvent(TuiKey.pageUp),
             0x22 => const TuiKeyEvent(TuiKey.pageDown),
             0x0D => const TuiKeyEvent(TuiKey.enter),
@@ -279,9 +322,21 @@ class WinTuiInput {
             0x72 => const TuiKeyEvent(TuiKey.f3),
             0x73 => const TuiKeyEvent(TuiKey.f4),
             0x74 => const TuiKeyEvent(TuiKey.f5),
+            0xB0 => const TuiKeyEvent(TuiKey.mediaNext),
+            0xB1 => const TuiKeyEvent(TuiKey.mediaPrev),
+            0xB2 => const TuiKeyEvent(TuiKey.mediaStop),
+            0xB3 => const TuiKeyEvent(TuiKey.mediaPlayPause),
             _ => null,
           };
           if (mapped != null) {
+            if (vk >= 0xB0 && vk <= 0xB3) {
+              _lastConsoleMediaAt[vk] = DateTime.now();
+              if (_getAsyncKeyState != null) {
+                try {
+                  _getAsyncKeyState!(vk);
+                } catch (_) {}
+              }
+            }
             events.add(mapped);
             continue;
           }
@@ -298,6 +353,63 @@ class WinTuiInput {
       }
     } finally {
       calloc.free(countPtr);
+    }
+  }
+
+  /// Polls global Windows media keys (`VK_MEDIA_*`) via `user32.dll`
+  /// `GetAsyncKeyState` with rising-edge detection so background presses
+  /// fire once without repeating. Safe no-op on non-Windows or FFI errors.
+  List<TuiKeyEvent> pollGlobalMediaKeys() {
+    if (!Platform.isWindows || _globalMediaInitFailed) return const [];
+    if (_getAsyncKeyState == null) {
+      try {
+        final u32 = DynamicLibrary.open('user32.dll');
+        _getAsyncKeyState =
+            u32.lookupFunction<_GetAsyncKeyStateNative, _GetAsyncKeyState>(
+          'GetAsyncKeyState',
+        );
+      } catch (_) {
+        _globalMediaInitFailed = true;
+        return const [];
+      }
+    }
+
+    final fn = _getAsyncKeyState;
+    if (fn == null) return const [];
+
+    try {
+      if (!_globalMediaPrimed) {
+        for (final (vk, _) in _mediaVkMappings) {
+          final state = fn(vk);
+          _globalMediaDown[vk] = (state & 0x8000) != 0;
+        }
+        _globalMediaPrimed = true;
+        return const [];
+      }
+
+      final now = DateTime.now();
+      final events = <TuiKeyEvent>[];
+      for (final (vk, tuiKey) in _mediaVkMappings) {
+        final state = fn(vk);
+        final isDown = (state & 0x8000) != 0;
+        final wasDown = _globalMediaDown[vk] ?? false;
+        final pressedSinceLast = (state & 0x0001) != 0;
+        _globalMediaDown[vk] = isDown;
+
+        final consoleAt = _lastConsoleMediaAt[vk];
+        if (consoleAt != null &&
+            now.difference(consoleAt).inMilliseconds < 250) {
+          continue;
+        }
+
+        if ((isDown && !wasDown) ||
+            (!isDown && !wasDown && pressedSinceLast)) {
+          events.add(TuiKeyEvent(tuiKey));
+        }
+      }
+      return events;
+    } catch (_) {
+      return const [];
     }
   }
 

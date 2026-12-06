@@ -80,20 +80,46 @@ enum RepeatMode {
 
 enum CliDesignTheme {
   liquidGlass,
-  synthwave;
+  synthwave,
+  oledMidnight,
+  amberHifi,
+  chameleon;
 
   String get label => switch (this) {
         CliDesignTheme.liquidGlass => 'Liquid Glass',
         CliDesignTheme.synthwave => 'Neon Synthwave',
+        CliDesignTheme.oledMidnight => 'OLED Midnight',
+        CliDesignTheme.amberHifi => 'Amber Hi-Fi',
+        CliDesignTheme.chameleon => 'Chameleon Cover',
       };
 
   String get storageValue => switch (this) {
         CliDesignTheme.liquidGlass => 'liquid_glass',
         CliDesignTheme.synthwave => 'synthwave',
+        CliDesignTheme.oledMidnight => 'oled_midnight',
+        CliDesignTheme.amberHifi => 'amber_hifi',
+        CliDesignTheme.chameleon => 'chameleon',
       };
+
+  CliDesignTheme get next {
+    const vals = CliDesignTheme.values;
+    return vals[(index + 1) % vals.length];
+  }
 
   static CliDesignTheme fromInput(String? raw) {
     final s = raw?.trim().toLowerCase() ?? '';
+    if (s.contains('oled') || s.contains('midnight')) {
+      return CliDesignTheme.oledMidnight;
+    }
+    if (s.contains('amber') ||
+        s.contains('hifi') ||
+        s.contains('hi-fi') ||
+        s.contains('tube')) {
+      return CliDesignTheme.amberHifi;
+    }
+    if (s.contains('chameleon') || s.contains('cover') || s == 'auto') {
+      return CliDesignTheme.chameleon;
+    }
     if (s.contains('synth') || s == 'neon') {
       return CliDesignTheme.synthwave;
     }

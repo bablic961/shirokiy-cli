@@ -3,9 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../audio/equalizer_presets.dart';
+import '../audio/mpv_ffi_engine.dart';
 import '../core/binary_locator.dart';
 import '../core/models.dart';
+import '../services/doctor_service.dart';
 import '../terminal/win_console.dart';
+import '../terminal/win_tui_input.dart';
 import 'player_controller.dart';
 
 enum _ActiveListContext {
@@ -22,13 +25,22 @@ enum _ActiveListContext {
 /// Claude Code / Antigravity CLI style interactive shell + one-shot command
 /// dispatcher for Shirokiy Player.
 class ReplShell {
-  ReplShell(this.controller);
+  ReplShell(this.controller, {this.jsonOutput = false});
+
+  static const String cliVersion = '2.0.0';
 
   final PlayerController controller;
+  final bool jsonOutput;
   _ActiveListContext _ctx = _ActiveListContext.none;
   bool _running = false;
 
   CliPalette get pal => CliConsole.paletteFor(controller.designTheme);
+
+  bool _isJsonMode(List<String> args) =>
+      jsonOutput || args.any((a) => a == '--json');
+
+  List<String> _stripJsonFlag(List<String> args) =>
+      args.where((a) => a != '--json').toList();
 
   static List<String> tokenizeCommand(String line) {
     final tokens = <String>[];
@@ -145,7 +157,7 @@ class ReplShell {
           _running = false;
           stdout.writeln(pal.muted('До встречи!'));
         case 'status' || 'np' || 'now':
-          _printNowPlayingBar();
+          _cmdStatus(rest);
         case 'play' || 'p':
           await _cmdPlay(rest);
         case 'pause':
@@ -153,15 +165,15 @@ class ReplShell {
           stdout.writeln(pal.warn('⏸ Пауза.'));
           _printNowPlayingBar();
         case 'resume' || 'r':
-          controller.resume();
-          stdout.writeln(pal.ok('▶ Воспроизведение продолжено.'));
-          _printNowPlayingBar();
+          await _cmdResume(rest);
         case 'toggle' || 'pp':
           controller.togglePlayPause();
           _printNowPlayingBar();
         case 'stop':
           controller.stop();
           stdout.writeln(pal.muted('⏹ Остановлено.'));
+        case 'mute':
+          _cmdMute(rest);
         case 'next' || '>>':
           await controller.next();
           _printNowPlayingBar();
@@ -188,15 +200,17 @@ class ReplShell {
         case 'crossfade' || 'fade':
           _cmdCrossfade(rest);
         case 'specs':
-          await _cmdSpecs();
+          await _cmdSpecs(rest);
+        case 'doctor':
+          await _cmdDoctor(rest);
+        case 'update':
+          await _cmdUpdate(rest);
         case 'queue':
           _cmdQueue();
         case 'jump':
           await _cmdJump(rest);
         case 'clear-queue':
-          controller.stop();
-          controller.queue.clear();
-          controller.currentIndex = -1;
+          controller.clearQueue(keepCurrent: false);
           stdout.writeln(pal.muted('Очередь очищена.'));
         case 'search' || 's':
           await _cmdSearch(rest);
@@ -205,7 +219,7 @@ class ReplShell {
         case 'vk':
           await _cmdSearch(['--src', 'vk', ...rest]);
         case 'vk-my':
-          await _cmdVkMy();
+          await _cmdVkMy(rest);
         case 'ym-token':
           await _cmdServiceToken(rest, isYandex: true);
         case 'vk-token':
@@ -230,12 +244,20 @@ class ReplShell {
           await _cmdDislike();
         case 'library' || 'lib':
           _cmdLibrary(rest);
+        case 'dedup':
+          _cmdDedup(rest);
+        case 'history':
+          _cmdHistory(rest);
         case 'fav':
           _cmdFav(rest);
         case 'playlists' || 'pls':
-          _cmdPlaylists();
+          _cmdPlaylists(rest);
         case 'playlist' || 'pl':
           await _cmdPlaylistAction(rest);
+        case 'export-playlist':
+          await _cmdExportPlaylist(rest);
+        case 'import-playlist':
+          await _cmdImportPlaylist(rest);
         case 'import':
           await _cmdImport(rest);
         case 'stats':
@@ -246,6 +268,8 @@ class ReplShell {
           await _cmdDownload(rest);
         case 'lyrics':
           await _cmdLyrics(rest);
+        case 'lyrics-offset':
+          _cmdLyricsOffset(rest);
         case 'eq':
           _cmdEq(rest);
         case 'theme':
@@ -253,12 +277,20 @@ class ReplShell {
         case 'profile':
           _cmdProfile(rest);
         default:
-          stdout.writeln(
-            pal.warn('Неизвестная команда «/$cmd». Введите /help для списка команд.'),
-          );
+          if (jsonOutput) {
+            stdout.writeln(jsonEncode({'error': 'Неизвестная команда: $cmd'}));
+          } else {
+            stdout.writeln(
+              pal.warn('Неизвестная команда «/$cmd». Введите /help для списка команд.'),
+            );
+          }
       }
     } catch (e) {
-      stdout.writeln(pal.err('Ошибка: $e'));
+      if (jsonOutput) {
+        stdout.writeln(jsonEncode({'error': e.toString()}));
+      } else {
+        stdout.writeln(pal.err('Ошибка: $e'));
+      }
     }
   }
 
@@ -270,23 +302,60 @@ class ReplShell {
 
     CliConsole.box(
       [
-        '${pal.primary('SHIROKIY PLAYER CLI', bold: true)}  ${pal.dim('v1.0.0')}  ${pal.secondary('• ${controller.designTheme.label}')}  $badge',
+        '${pal.primary('SHIROKIY PLAYER CLI', bold: true)}  ${pal.dim('v$cliVersion (Studio 4.0)')}  ${pal.secondary('• ${controller.designTheme.label}')}  $badge',
         '${pal.muted('Профиль:')} ${pal.bright(controller.profile.label)} ${pal.dim('(${db.resolveDbPath()})')}',
         '${pal.muted('Медиатека:')} ${pal.bright(pluralRu(trackCount, 'трек', 'трека', 'треков'))} ${pal.dim('•')} ${pal.bright(pluralRu(plCount, 'плейлист', 'плейлиста', 'плейлистов'))}',
         pal.dim('─' * 56),
         '${pal.accent('/search')} <запрос>   ${pal.muted('Поиск (YT/SC/Deezer/No Censure)')}  ${pal.accent('/wave')}      ${pal.muted('Моя волна')}',
         '${pal.accent('/artist')} <имя>      ${pal.muted('Карточка + удалённые альбомы')}    ${pal.accent('/album')} <#> ${pal.muted('Открыть релиз')}',
         '${pal.accent('/library')}           ${pal.muted('Скачанные треки и оффлайн')}       ${pal.accent('/lyrics')}    ${pal.muted('Текст + караоке')}',
-        '${pal.accent('/eq')}                ${pal.muted('10-полосный эквалайзер (30)')}     ${pal.accent('/quality')}   ${pal.muted('LDAC/LDAC+/NoCen')}',
-        '${pal.accent('/theme')} <glass|synthwave>   ${pal.accent('/help')} <раздел>   ${pal.accent('1..N / p 1 / d 1')} ${pal.muted('— быстрые действия')}',
+        '${pal.accent('/doctor')} / ${pal.accent('/history')} ${pal.muted('Диагностика и история')}         ${pal.accent('/quality')}   ${pal.muted('LDAC/LDAC+/NoCen')}',
+        '${pal.accent('/theme')} <glass|synthwave|oled|amber|chameleon>  ${pal.accent('/help')}  ${pal.accent('1..N / p 1 / d 1')}',
       ],
       palette: pal,
-      title: 'Shirokiy Terminal Audio Studio',
+      title: 'Shirokiy Terminal Audio Studio 4.0',
       crimsonBorder: controller.qualityMode.isNoCensure,
     );
   }
 
+  void _cmdStatus(List<String> rawArgs) {
+    if (_isJsonMode(rawArgs)) {
+      stdout.writeln(
+        jsonEncode({
+          'isPlaying': controller.isPlaying,
+          'isResolving': controller.isResolving,
+          'isBuffering': controller.isBuffering,
+          'isMuted': controller.isMuted,
+          'volume': controller.volume,
+          'speed': controller.speed,
+          'positionMs': controller.positionMs,
+          'durationMs': controller.durationMs,
+          'bufferedMs': controller.bufferedMs,
+          'liveBitrateKbps': controller.liveBitrateKbps,
+          'streamLabel': controller.currentStreamLabel,
+          'liveIcyTitle': controller.liveIcyTitle,
+          'qualityMode': controller.qualityMode.storageValue,
+          'theme': controller.designTheme.storageValue,
+          'profile': controller.profile.label,
+          'shuffle': controller.shuffle,
+          'repeatMode': controller.repeatMode.name,
+          'eqEnabled': controller.eqEnabled,
+          'eqPresetId': controller.eqPresetId,
+          'lyricsOffsetMs': controller.lyricsOffsetMs,
+          'queueLength': controller.queue.length,
+          'currentIndex': controller.currentIndex,
+          'currentTrack': controller.currentTrack == null
+              ? null
+              : _trackToJson(controller.currentTrack!),
+        }),
+      );
+      return;
+    }
+    _printNowPlayingBar();
+  }
+
   void _printNowPlayingBar() {
+    if (jsonOutput) return;
     final t = controller.currentTrack;
     if (t == null) {
       stdout.writeln(
@@ -295,33 +364,45 @@ class ReplShell {
       return;
     }
     final icon = controller.isPlaying ? pal.ok('▶') : pal.warn('⏸');
-    final bar = CliConsole.progressBar(
+    final bar = CliConsole.gradientProgressBar(
       controller.positionMs,
       controller.durationMs,
       pal,
-      width: 30,
+      width: 28,
+      bufferedMs: controller.bufferedMs,
+      live: controller.isLiveStream,
     );
     final posStr = formatDurationMs(controller.positionMs);
     final durStr = formatDurationMs(controller.durationMs);
     final streamInfo = controller.currentStreamLabel ??
         (t.isCdLdac ? 'CD (LDAC)' : '${t.bitrateKbps ?? 320} kbps');
-    final volPct = (controller.volume * 100).round();
+    final meter = CliConsole.volumeMeter(
+      controller.volume,
+      pal,
+      muted: controller.isMuted,
+      bars: 6,
+    );
+    final sleepRem = controller.sleepRemaining;
     final flags = <String>[
       if (controller.eqEnabled) 'EQ:${controller.eqPresetId}',
-      if ((controller.speed - 1.0).abs() >= 0.05) '${controller.speed.toStringAsFixed(2)}x',
+      if ((controller.speed - 1.0).abs() >= 0.05)
+        '${controller.speed.toStringAsFixed(2)}x',
       if (controller.shuffle) 'SHUFFLE',
-      if (controller.repeatMode != RepeatMode.off) 'REP:${controller.repeatMode.label}',
+      if (controller.repeatMode != RepeatMode.off)
+        'REP:${controller.repeatMode.label}',
+      if (controller.lyricsOffsetMs != 0)
+        'LRC:${controller.lyricsOffsetMs > 0 ? "+" : ""}${controller.lyricsOffsetMs}ms',
+      if (controller.isNextTrackPreloaded) '⚡PRELOAD',
       if (controller.loopAMs != null)
         'A-B:${formatDurationMs(controller.loopAMs!)}-${controller.loopBMs != null ? formatDurationMs(controller.loopBMs!) : '?'}',
-      if (controller.sleepUntil != null)
-        'СОН:${controller.sleepUntil!.difference(DateTime.now()).inMinutes}м',
+      if (sleepRem != null) 'СОН:${sleepRem.inMinutes + 1}м',
       if (controller.sleepEndOfTrack) 'СОН:конец трека',
     ];
 
     CliConsole.box(
       [
         '$icon ${pal.bright(CliConsole.truncate('${t.artist} — ${t.title}', 64), bold: true)}  ${pal.dim('[${controller.currentIndex + 1}/${controller.queue.length}]')}',
-        '$bar ${pal.bright(posStr)} ${pal.dim('/')} ${pal.muted(durStr)}   ${pal.accent(streamInfo)}   ${pal.muted('🔊 $volPct%')}',
+        '$bar ${pal.bright(posStr)} ${pal.dim('/')} ${pal.muted(durStr)}   ${pal.accent(streamInfo)}   $meter',
         if (flags.isNotEmpty) pal.secondary(flags.join(' • ')),
       ],
       palette: pal,
@@ -636,15 +717,106 @@ class ReplShell {
     stdout.writeln(pal.muted('A-B цикл сброшен.'));
   }
 
+  Future<void> _cmdResume([List<String> rawArgs = const []]) async {
+    final isJson = _isJsonMode(rawArgs);
+    if (controller.currentTrack == null && controller.queue.isEmpty) {
+      final res = controller.restoreSession(autoPlay: true);
+      if (isJson) {
+        stdout.writeln(
+          jsonEncode({
+            'restored': res.restored,
+            'queueLength': controller.queue.length,
+            'currentIndex': controller.currentIndex,
+            'currentTrack': controller.currentTrack == null
+                ? null
+                : _trackToJson(controller.currentTrack!),
+          }),
+        );
+        return;
+      }
+      if (!res.restored) {
+        stdout.writeln(pal.muted('Сохранённая сессия не найдена.'));
+        return;
+      }
+      stdout.writeln(
+        pal.ok('▶ Сессия восстановлена (${controller.queue.length} трек.).'),
+      );
+      _printNowPlayingBar();
+      return;
+    }
+    controller.resume();
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'restored': false,
+          'isPlaying': controller.isPlaying,
+          'queueLength': controller.queue.length,
+          'currentIndex': controller.currentIndex,
+          'currentTrack': controller.currentTrack == null
+              ? null
+              : _trackToJson(controller.currentTrack!),
+        }),
+      );
+      return;
+    }
+    stdout.writeln(pal.ok('▶ Воспроизведение продолжено.'));
+    _printNowPlayingBar();
+  }
+
+  void _cmdMute(List<String> rawArgs) {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
+    if (args.isNotEmpty) {
+      final v = args.first.toLowerCase();
+      if (v == 'on' || v == '1' || v == 'true') {
+        if (!controller.isMuted) controller.toggleMute();
+      } else if (v == 'off' || v == '0' || v == 'false') {
+        if (controller.isMuted) controller.toggleMute();
+      } else {
+        controller.toggleMute();
+      }
+    } else {
+      controller.toggleMute();
+    }
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'isMuted': controller.isMuted,
+          'volume': controller.volume,
+        }),
+      );
+      return;
+    }
+    final meter = CliConsole.volumeMeter(
+      controller.volume,
+      pal,
+      muted: controller.isMuted,
+      bars: 8,
+    );
+    stdout.writeln(
+      controller.isMuted
+          ? '${pal.warn('🔇 Звук выключен (Mute)')}  $meter'
+          : '${pal.ok('🔊 Звук включён (${(controller.volume * 100).round()}%)')}  $meter',
+    );
+  }
+
   void _cmdSleep(List<String> args) {
     if (args.isEmpty) {
-      stdout.writeln(pal.muted('Использование: /sleep <минуты | track | off>'));
+      final rem = controller.sleepRemaining;
+      if (controller.sleepEndOfTrack) {
+        stdout.writeln(pal.primary('⏱ Таймер сна: в конце текущего трека.'));
+      } else if (rem != null) {
+        stdout.writeln(
+          pal.primary('⏱ Таймер сна: осталось ${rem.inMinutes + 1} мин.'),
+        );
+      } else {
+        stdout.writeln(pal.muted('Использование: /sleep <минуты | end | off>'));
+      }
       return;
     }
     final arg = args.first.toLowerCase();
     if (arg == 'off' || arg == '0') {
-      controller.sleepUntil = null;
-      controller.sleepEndOfTrack = false;
+      controller.setSleepMinutes(0);
       stdout.writeln(pal.muted('Таймер сна отключён.'));
       return;
     }
@@ -656,11 +828,10 @@ class ReplShell {
     }
     final mins = int.tryParse(arg);
     if (mins == null || mins <= 0) {
-      stdout.writeln(pal.warn('Укажите положительное число минут или track / off'));
+      stdout.writeln(pal.warn('Укажите положительное число минут или end / off'));
       return;
     }
-    controller.sleepEndOfTrack = false;
-    controller.sleepUntil = DateTime.now().add(Duration(minutes: mins));
+    controller.setSleepMinutes(mins);
     stdout.writeln(pal.ok('⏱ Таймер сна установлен на $mins мин.'));
   }
 
@@ -678,17 +849,44 @@ class ReplShell {
     stdout.writeln(pal.ok('Кроссфейд: $sec сек.'));
   }
 
-  Future<void> _cmdSpecs() async {
+  Future<void> _cmdSpecs(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
     final t = controller.currentTrack;
-    final snap = controller.probeMpvInit();
+    AudioSpecsSnapshot? snap;
+    try {
+      snap = controller.probeMpvInit();
+    } catch (_) {
+      snap = controller.readLiveSpecs();
+    }
     final ytdlp = await CliBinaryLocator.find('yt-dlp');
     final ffmpeg = await CliBinaryLocator.find('ffmpeg');
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'track': t == null ? null : _trackToJson(t),
+          'mpvInitialized': snap != null,
+          'qualityMode': controller.qualityMode.storageValue,
+          'streamLabel': controller.currentStreamLabel,
+          'codec': snap?.codec,
+          'format': snap?.format,
+          'sampleRateHz': snap?.sampleRateHz,
+          'sampleFormat': snap?.sampleFormat,
+          'channelCount': snap?.channelCount,
+          'bitrateKbps': snap?.bitrateKbps ?? t?.bitrateKbps,
+          'liveBitrateKbps': controller.liveBitrateKbps,
+          'tools': {'ytDlp': ytdlp, 'ffmpeg': ffmpeg},
+        }),
+      );
+      return;
+    }
     CliConsole.box(
       [
         if (t != null)
           '${pal.muted('Трек:')}       ${pal.bright('${t.artist} — ${t.title}')}'
+        else if (snap != null)
+          '${pal.muted('Движок:')}     ${pal.ok('libmpv-2.dll инициализирован (готов к воспроизведению)')}'
         else
-          '${pal.muted('Движок:')}     ${pal.ok('libmpv-2.dll инициализирован (готов к воспроизведению)')}',
+          '${pal.muted('Движок:')}     ${pal.warn('libmpv-2.dll недоступен в текущем окружении')}',
         '${pal.muted('Режим:')}      ${controller.qualityMode.label}',
         '${pal.muted('Поток:')}      ${pal.accent(controller.currentStreamLabel ?? 'ожидание')}',
         if (snap != null && t != null) ...[
@@ -702,6 +900,105 @@ class ReplShell {
       palette: pal,
       title: 'Аудио-характеристики (Specs)',
     );
+  }
+
+  Future<void> _cmdDoctor(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
+    final report = await DoctorService.runDiagnostics(controller);
+    if (isJson) {
+      stdout.writeln(jsonEncode(report.toJson()));
+      return;
+    }
+    CliConsole.box(
+      report.formatConsoleLines(pal),
+      palette: pal,
+      title: 'Диагностика Shirokiy CLI v$cliVersion',
+    );
+  }
+
+  Future<void> _cmdUpdate(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
+    final apply = args.any((a) => a == '--apply' || a == 'apply');
+    final autoConfirm = args.any((a) => a == '--yes' || a == '-y');
+
+    if (!isJson) {
+      stdout.writeln(
+        pal.muted('⏳ Проверка обновлений на GitHub (текущая: v$cliVersion)...'),
+      );
+    }
+    final res = await DoctorService.checkLatestRelease(cliVersion);
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'currentVersion': cliVersion,
+          'latestTag': res.latestTag,
+          'url': res.url,
+          'updateAvailable': res.updateAvailable,
+          'error': res.error,
+        }),
+      );
+      return;
+    }
+    if (res.error != null) {
+      stdout.writeln(pal.warn('Не удалось проверить обновления: ${res.error}'));
+      stdout.writeln(pal.dim('Релизы: ${res.url}'));
+      return;
+    }
+    if (!res.updateAvailable) {
+      stdout.writeln(
+        pal.ok(
+          '✔ Установлена актуальная версия v$cliVersion (последний релиз: ${res.latestTag}).',
+        ),
+      );
+      return;
+    }
+    stdout.writeln(
+      pal.primary('⬆ Доступно обновление: ${res.latestTag} (установлена v$cliVersion)'),
+    );
+    stdout.writeln(pal.muted('  Страница релиза: ${res.url}'));
+    if (!apply) {
+      stdout.writeln(
+        pal.dim('  Запустите `shirokiy update --apply` для установки через install.ps1.'),
+      );
+      return;
+    }
+    if (!Platform.isWindows) {
+      stdout.writeln(pal.warn('Автообновление install.ps1 поддерживается только на Windows.'));
+      return;
+    }
+    var confirmed = autoConfirm;
+    if (!confirmed && WinTuiInput.isInteractiveTty) {
+      stdout.write(
+        pal.bright('Установить ${res.latestTag} через install.ps1? [y/N]: '),
+      );
+      final ans = (stdin.readLineSync(encoding: utf8) ?? '').trim().toLowerCase();
+      confirmed = ans == 'y' || ans == 'yes' || ans == 'д' || ans == 'да';
+    }
+    if (!confirmed) {
+      stdout.writeln(
+        pal.muted('Обновление не запущено. Передайте `--apply --yes` или подтвердите [y].'),
+      );
+      return;
+    }
+    stdout.writeln(pal.muted('Запуск PowerShell-установщика install.ps1...'));
+    final proc = await Process.start(
+      'powershell',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        'irm https://raw.githubusercontent.com/bablic961/shirokiy-cli/main/install.ps1 | iex',
+      ],
+      mode: ProcessStartMode.inheritStdio,
+    );
+    final code = await proc.exitCode;
+    if (code == 0) {
+      stdout.writeln(pal.ok('✔ Обновление успешно установлено. Перезапустите shirokiy.'));
+    } else {
+      stdout.writeln(pal.err('✖ Установщик завершился с кодом $code.'));
+    }
   }
 
   void _cmdQueue() {
@@ -734,14 +1031,20 @@ class ReplShell {
     _printNowPlayingBar();
   }
 
-  Future<void> _cmdSearch(List<String> args) async {
+  Future<void> _cmdSearch(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
     if (args.isEmpty) {
-      stdout.writeln(
-        pal.muted(
-          'Использование: /search [--src auto|yandex|vk|yt|sc|archive] <запрос>\n'
-          'Быстрые алиасы: /ym <запрос> (Яндекс Музыка), /vk <запрос> (VK Музыка), /vk-my',
-        ),
-      );
+      if (isJson) {
+        stdout.writeln(jsonEncode({'error': 'Укажите поисковый запрос'}));
+      } else {
+        stdout.writeln(
+          pal.muted(
+            'Использование: /search [--src auto|yandex|vk|yt|sc|archive] <запрос>\n'
+            'Быстрые алиасы: /ym <запрос> (Яндекс Музыка), /vk <запрос> (VK Музыка), /vk-my',
+          ),
+        );
+      }
       return;
     }
     var src = controller.searchSourceMode;
@@ -756,11 +1059,14 @@ class ReplShell {
     final query = words.join(' ').trim();
     if (query.isEmpty) return;
 
-    stdout.writeln(
-      pal.muted(
-        '🔎 Поиск ($src • ${controller.qualityMode.label}): «$query»...',
-      ),
-    );
+    if (!isJson) {
+      stdout.writeln(
+        pal.muted(
+          '🔎 Поиск ($src • ${controller.qualityMode.label}): «$query»...',
+        ),
+      );
+    }
+    controller.db.addSearchHistory(query);
     final tracks = await controller.catalog.searchTracks(
       query,
       noCensure: controller.qualityMode.isNoCensure,
@@ -769,17 +1075,42 @@ class ReplShell {
     );
     controller.contextRemoteTracks = tracks;
     _ctx = _ActiveListContext.remoteTracks;
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'query': query,
+          'source': src,
+          'qualityMode': controller.qualityMode.storageValue,
+          'count': tracks.length,
+          'tracks': [for (final t in tracks) _remoteTrackToJson(t)],
+        }),
+      );
+      return;
+    }
     _printRemoteTracksList(
       tracks,
       title: 'Результаты ($src): $query',
     );
   }
 
-  Future<void> _cmdVkMy() async {
-    stdout.writeln(pal.muted('🔎 Загрузка «Моих аудиозаписей» VK Музыки...'));
+  Future<void> _cmdVkMy(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
+    if (!isJson) {
+      stdout.writeln(pal.muted('🔎 Загрузка «Моих аудиозаписей» VK Музыки...'));
+    }
     final tracks = await controller.catalog.yandexVk.getVkMyAudio(limit: 50);
     controller.contextRemoteTracks = tracks;
     _ctx = _ActiveListContext.remoteTracks;
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'source': 'vk_my',
+          'count': tracks.length,
+          'tracks': [for (final t in tracks) _remoteTrackToJson(t)],
+        }),
+      );
+      return;
+    }
     _printRemoteTracksList(tracks, title: 'VK Музыка — Мои аудиозаписи');
   }
 
@@ -1163,18 +1494,100 @@ class ReplShell {
     _printNowPlayingBar();
   }
 
-  void _cmdLibrary(List<String> args) {
+  void _cmdLibrary(List<String> rawArgs) {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
     final q = args.join(' ').trim();
     final tracks = q.isEmpty
         ? controller.db.getAllTracks()
         : controller.db.searchTracks(q);
     controller.contextLocalTracks = tracks;
     _ctx = _ActiveListContext.localTracks;
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'profile': controller.profile.label,
+          'query': q.isEmpty ? null : q,
+          'count': tracks.length,
+          'tracks': [for (final t in tracks) _trackToJson(t)],
+        }),
+      );
+      return;
+    }
     _printLocalTracksList(
       tracks,
       title: q.isEmpty
           ? 'Медиатека (${controller.profile.label})'
           : 'Поиск в медиатеке: $q',
+    );
+  }
+
+  void _cmdDedup(List<String> rawArgs) {
+    final isJson = _isJsonMode(rawArgs);
+    final removed = controller.db.removeDuplicateTracks();
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'removed': removed,
+          'remaining': controller.db.getAllTracks().length,
+        }),
+      );
+      return;
+    }
+    stdout.writeln(
+      removed > 0
+          ? pal.ok(
+              '✔ Удалено дубликатов: $removed (офлайн и более высокий битрейт сохранены).',
+            )
+          : pal.muted('Дубликаты в медиатеке не найдены.'),
+    );
+  }
+
+  void _cmdHistory(List<String> rawArgs) {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
+    final limit = (args.isNotEmpty ? int.tryParse(args.first) : null) ?? 20;
+    final recentTracks =
+        controller.db.getRecentHistoryTracks(limit: limit.clamp(1, 100));
+    final searchHistory = controller.db.getSearchHistory(limit: 15);
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'recentTracks': [for (final t in recentTracks) _trackToJson(t)],
+          'searchHistory': searchHistory,
+        }),
+      );
+      return;
+    }
+    if (recentTracks.isEmpty && searchHistory.isEmpty) {
+      stdout.writeln(pal.muted('История прослушиваний и поиска пока пуста.'));
+      return;
+    }
+    if (recentTracks.isNotEmpty) {
+      controller.contextLocalTracks = recentTracks;
+      _ctx = _ActiveListContext.localTracks;
+    }
+    final lines = <String>[
+      if (recentTracks.isNotEmpty) ...[
+        pal.primary(
+          'Недавно прослушанные (${recentTracks.length}):',
+          bold: true,
+        ),
+        for (var i = 0; i < recentTracks.length; i++)
+          '  ${pal.secondary('${(i + 1).toString().padLeft(2)}.')} ${pal.bright('${recentTracks[i].artist} — ${recentTracks[i].title}')} ${pal.muted(recentTracks[i].formattedDuration)}',
+      ],
+      if (searchHistory.isNotEmpty) ...[
+        if (recentTracks.isNotEmpty) '',
+        pal.secondary('История поиска (${searchHistory.length}):', bold: true),
+        for (final q in searchHistory) '  ${pal.dim('•')} $q',
+      ],
+      if (recentTracks.isNotEmpty)
+        pal.dim('Действия: 1..N слушать • n 1 следующим • q 1 в очередь'),
+    ];
+    CliConsole.box(
+      lines,
+      palette: pal,
+      title: 'История (${controller.profile.label})',
     );
   }
 
@@ -1203,10 +1616,21 @@ class ReplShell {
     _printLocalTracksList(favTracks, title: 'Любимые треки (♥ ${favTracks.length})');
   }
 
-  void _cmdPlaylists() {
+  void _cmdPlaylists([List<String> rawArgs = const []]) {
+    final isJson = _isJsonMode(rawArgs);
     final pls = controller.db.getAllPlaylists();
     controller.contextPlaylists = pls;
     _ctx = _ActiveListContext.localPlaylists;
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'profile': controller.profile.label,
+          'count': pls.length,
+          'playlists': [for (final pl in pls) _playlistToJson(pl)],
+        }),
+      );
+      return;
+    }
     if (pls.isEmpty) {
       stdout.writeln(pal.muted('Плейлистов нет. Создать: /playlist create "Название"'));
       return;
@@ -1222,9 +1646,11 @@ class ReplShell {
     );
   }
 
-  Future<void> _cmdPlaylistAction(List<String> args) async {
+  Future<void> _cmdPlaylistAction(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
     if (args.isEmpty) {
-      _cmdPlaylists();
+      _cmdPlaylists(rawArgs);
       return;
     }
     final sub = args.first.toLowerCase();
@@ -1237,21 +1663,40 @@ class ReplShell {
           return;
         }
         final created = controller.db.createPlaylist(name: name);
-        stdout.writeln(pal.ok('Плейлист «${created.name}» создан.'));
+        if (isJson) {
+          stdout.writeln(jsonEncode(_playlistToJson(created)));
+        } else {
+          stdout.writeln(pal.ok('Плейлист «${created.name}» создан.'));
+        }
       case 'open':
+        final pls = controller.contextPlaylists.isNotEmpty
+            ? controller.contextPlaylists
+            : controller.db.getAllPlaylists();
         final numIdx = rest.isNotEmpty ? int.tryParse(rest.first) : null;
-        if (numIdx != null && numIdx >= 1 && numIdx <= controller.contextPlaylists.length) {
-          final pl = controller.contextPlaylists[numIdx - 1];
+        if (numIdx != null && numIdx >= 1 && numIdx <= pls.length) {
+          final pl = pls[numIdx - 1];
           final tracks = controller.db.getTracksByPlaylist(pl.id);
           controller.currentPlaylist = pl;
           controller.contextLocalTracks = tracks;
           _ctx = _ActiveListContext.localTracks;
-          _printLocalTracksList(tracks, title: 'Плейлист: ${pl.name}');
+          if (isJson) {
+            stdout.writeln(
+              jsonEncode({
+                'playlist': _playlistToJson(pl),
+                'tracks': [for (final t in tracks) _trackToJson(t)],
+              }),
+            );
+          } else {
+            _printLocalTracksList(tracks, title: 'Плейлист: ${pl.name}');
+          }
         }
       case 'play':
+        final pls = controller.contextPlaylists.isNotEmpty
+            ? controller.contextPlaylists
+            : controller.db.getAllPlaylists();
         final numIdx = rest.isNotEmpty ? int.tryParse(rest.first) : null;
-        if (numIdx != null && numIdx >= 1 && numIdx <= controller.contextPlaylists.length) {
-          final pl = controller.contextPlaylists[numIdx - 1];
+        if (numIdx != null && numIdx >= 1 && numIdx <= pls.length) {
+          final pl = pls[numIdx - 1];
           final tracks = controller.db.getTracksByPlaylist(pl.id);
           if (tracks.isEmpty) {
             stdout.writeln(pal.warn('В плейлисте «${pl.name}» нет треков.'));
@@ -1311,6 +1756,111 @@ class ReplShell {
     }
   }
 
+  Playlist? _resolvePlaylist(String selector, List<Playlist> allPls) {
+    final trimmed = selector.trim();
+    if (trimmed.isEmpty) return null;
+    final idx = int.tryParse(trimmed);
+    if (idx != null) {
+      if (controller.contextPlaylists.isNotEmpty &&
+          idx >= 1 &&
+          idx <= controller.contextPlaylists.length) {
+        return controller.contextPlaylists[idx - 1];
+      }
+      if (idx >= 1 && idx <= allPls.length) {
+        return allPls[idx - 1];
+      }
+    }
+    for (final pl in allPls) {
+      if (pl.id == trimmed) return pl;
+    }
+    final lower = trimmed.toLowerCase();
+    for (final pl in allPls) {
+      if (pl.name.trim().toLowerCase() == lower) return pl;
+    }
+    for (final pl in allPls) {
+      if (pl.name.toLowerCase().contains(lower)) return pl;
+    }
+    return null;
+  }
+
+  Future<void> _cmdExportPlaylist(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
+    if (args.length < 2) {
+      stdout.writeln(
+        pal.muted('Использование: /export-playlist <id|#|"Название"> <путь.m3u8|.json>'),
+      );
+      return;
+    }
+    final targetPath = args.last.trim();
+    final selector = args.sublist(0, args.length - 1).join(' ').trim();
+    final pls = controller.db.getAllPlaylists();
+    final pl = _resolvePlaylist(selector, pls);
+    if (pl == null) {
+      if (isJson) {
+        stdout.writeln(jsonEncode({'error': 'Плейлист не найден: $selector'}));
+      } else {
+        stdout.writeln(pal.warn('Плейлист «$selector» не найден.'));
+      }
+      return;
+    }
+    final tracks = controller.db.getTracksByPlaylist(pl.id);
+    await DoctorService.exportPlaylist(
+      tracks,
+      targetPath,
+      playlistName: pl.name,
+    );
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'playlist': _playlistToJson(pl),
+          'exportedTracks': tracks.length,
+          'path': targetPath,
+        }),
+      );
+    } else {
+      stdout.writeln(
+        pal.ok(
+          '✔ Экспортировано ${tracks.length} трек. из «${pl.name}» → $targetPath',
+        ),
+      );
+    }
+  }
+
+  Future<void> _cmdImportPlaylist(List<String> rawArgs) async {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
+    if (args.isEmpty) {
+      stdout.writeln(
+        pal.muted('Использование: /import-playlist <путь.m3u8|.json> [Название]'),
+      );
+      return;
+    }
+    final sourcePath = args.first.trim();
+    final overrideName =
+        args.length > 1 ? args.sublist(1).join(' ').trim() : null;
+    final res = await DoctorService.importPlaylist(
+      sourcePath,
+      controller.db,
+      overrideName: overrideName,
+    );
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'playlist': _playlistToJson(res.playlist),
+          'addedCount': res.addedCount,
+          'skippedCount': res.skippedCount,
+        }),
+      );
+    } else {
+      stdout.writeln(
+        pal.ok(
+          '✔ Импортирован плейлист «${res.playlist.name}»: добавлено ${res.addedCount}, пропущено ${res.skippedCount}.',
+        ),
+      );
+    }
+  }
+
   Future<void> _cmdImport(List<String> args) async {
     final path = args.join(' ').trim();
     if (path.isEmpty) {
@@ -1324,11 +1874,44 @@ class ReplShell {
     );
   }
 
-  void _cmdStats(List<String> args) {
+  void _cmdStats(List<String> rawArgs) {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
     final period = args.isEmpty
         ? ListeningStatsPeriod.all
         : ListeningStatsPeriod.fromInput(args.first);
     final st = controller.db.getListeningStats(window: period.window);
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({
+          'profile': controller.profile.label,
+          'period': period.name,
+          'periodLabel': period.label,
+          'totalPlays': st.totalPlays,
+          'uniqueTracks': st.uniqueTracks,
+          'totalDurationMs': st.totalDurationMs,
+          'topArtists': [
+            for (final a in st.topArtists)
+              {
+                'artist': a.artist,
+                'playCount': a.playCount,
+                'totalMs': a.totalMs,
+              },
+          ],
+          'topTracks': [
+            for (final t in st.topTracks)
+              {
+                'trackId': t.trackId,
+                'title': t.title,
+                'artist': t.artist,
+                'playCount': t.playCount,
+                'totalMs': t.totalMs,
+              },
+          ],
+        }),
+      );
+      return;
+    }
     final lines = <String>[
       '${pal.muted('Период:')}           ${pal.bright(period.label, bold: true)}',
       '${pal.muted('Прослушиваний:')}    ${pal.primary('${st.totalPlays}', bold: true)} (${st.uniqueTracks} уник. треков)',
@@ -1544,7 +2127,7 @@ class ReplShell {
     if (live && res.hasSynced && cur != null) {
       stdout.writeln(pal.primary('🎤 Живой режим текста (Ctrl+C для выхода не нажимать — ждите конец или 20 сек демо)'));
       for (var step = 0; step < 30 && controller.isPlaying; step++) {
-        final pos = controller.positionMs;
+        final pos = (controller.positionMs + controller.lyricsOffsetMs).clamp(0, 86400000);
         var activeIdx = 0;
         for (var i = 0; i < res.syncedLines.length; i++) {
           if (res.syncedLines[i].timestampMs <= pos) activeIdx = i;
@@ -1571,6 +2154,51 @@ class ReplShell {
             .toList()
         : res.plainLyrics!.split('\n');
     CliConsole.box(lines, palette: pal, title: 'Текст: $artist — $title');
+  }
+
+  void _cmdLyricsOffset(List<String> rawArgs) {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
+    if (args.isEmpty) {
+      if (isJson) {
+        stdout.writeln(jsonEncode({'lyricsOffsetMs': controller.lyricsOffsetMs}));
+      } else {
+        final sign = controller.lyricsOffsetMs >= 0 ? '+' : '';
+        stdout.writeln(
+          pal.primary(
+            'Сдвиг текста (LRCLIB): $sign${controller.lyricsOffsetMs} мс (/lyrics-offset <+250|-250|reset>)',
+          ),
+        );
+      }
+      return;
+    }
+    final raw = args.first.trim().toLowerCase();
+    if (raw == 'reset' || raw == '0') {
+      controller.resetLyricsOffset();
+      if (isJson) {
+        stdout.writeln(jsonEncode({'lyricsOffsetMs': controller.lyricsOffsetMs}));
+      } else {
+        stdout.writeln(pal.ok('⏱ Сдвиг текста сброшен: 0 мс.'));
+      }
+      return;
+    }
+    final cleaned = raw.replaceAll('ms', '').replaceAll('мс', '').trim();
+    final delta = int.tryParse(cleaned);
+    if (delta == null) {
+      stdout.writeln(
+        pal.warn('Укажите смещение в мс (например: +250, -250) или reset.'),
+      );
+      return;
+    }
+    controller.adjustLyricsOffset(delta);
+    final sign = controller.lyricsOffsetMs >= 0 ? '+' : '';
+    if (isJson) {
+      stdout.writeln(jsonEncode({'lyricsOffsetMs': controller.lyricsOffsetMs}));
+    } else {
+      stdout.writeln(
+        pal.ok('⏱ Сдвиг текста (LRCLIB): $sign${controller.lyricsOffsetMs} мс.'),
+      );
+    }
   }
 
   void _cmdEq(List<String> args) {
@@ -1679,13 +2307,38 @@ class ReplShell {
     CliConsole.box(lines, palette: pal, title: 'Эквалайзер (10 полос)');
   }
 
-  void _cmdTheme(List<String> args) {
+  void _cmdTheme(List<String> rawArgs) {
+    final isJson = _isJsonMode(rawArgs);
+    final args = _stripJsonFlag(rawArgs);
     if (args.isEmpty) {
-      stdout.writeln(pal.primary('Тема: ${controller.designTheme.label} (/theme glass | synthwave)'));
+      if (isJson) {
+        stdout.writeln(
+          jsonEncode({
+            'theme': controller.designTheme.storageValue,
+            'label': controller.designTheme.label,
+            'available': [
+              for (final t in CliDesignTheme.values)
+                {'id': t.storageValue, 'label': t.label},
+            ],
+          }),
+        );
+      } else {
+        stdout.writeln(
+          pal.primary(
+            'Тема: ${controller.designTheme.label} (/theme glass | synthwave | oled | amber | chameleon)',
+          ),
+        );
+      }
       return;
     }
     final next = CliDesignTheme.fromInput(args.first);
     controller.setTheme(next);
+    if (isJson) {
+      stdout.writeln(
+        jsonEncode({'theme': next.storageValue, 'label': next.label}),
+      );
+      return;
+    }
     stdout.writeln(pal.ok('Тема переключена: ${next.label}'));
     _printBanner();
   }
@@ -1755,31 +2408,75 @@ class ReplShell {
     CliConsole.box(
       [
         pal.primary('ВОСПРОИЗВЕДЕНИЕ И ОЧЕРЕДЬ', bold: true),
-        '  /play [запрос|#]   Запуск трека       /pause /resume /stop  Пауза / Стоп',
+        '  /play [запрос|#]   Запуск трека       /pause /resume /stop  Пауза / Сессия / Стоп',
         '  /next /prev        След / Пред трек   /seek <мм:сс|+15|-10> Перемотка',
-        '  /vol <0..100>      Громкость          /speed <0.5..2.5>     Скорость',
-        '  /repeat <off|one|all>                 /shuffle              Перемешать',
-        '  /ab [a|b|clear]    A-B повтор         /sleep <мин|track|off> Таймер сна',
+        '  /vol <0..100>      Громкость          /mute [on|off]        Без звука',
+        '  /speed <0.5..2.5>  Скорость           /repeat <off|one|all> /shuffle',
+        '  /ab [a|b|clear]    A-B повтор         /sleep <мин|end|off>  Таймер сна',
         '  /crossfade <0..12> Кроссфейд          /specs                Спеки потока',
         '  /queue /jump <#>   Очередь            /lyrics [live]        Текст песни',
+        '  /lyrics-offset <мс|reset>             Сдвиг синхронных субтитров LRCLIB',
         '',
         pal.primary('ПОИСК, АРТИСТЫ, NO CENSURE И ВОЛНА', bold: true),
-        '  /search [--src auto|yt|sc|archive] <запрос>   Поиск музыки',
+        '  /search [--src auto|ym|vk|yt|sc|archive] <запрос>   Поиск (также /ym, /vk, /vk-my)',
         '  /artists <имя>  | /artist <имя|#>             Карточка + удалённые альбомы',
         '  /album <#>                                    Открыть альбом + восст. треков',
         '  /playlists-remote <запрос>                    Плейлисты YouTube & Deezer',
         '  /wave [all|discovery|familiar|energetic|chill] + /dislike',
         '  /quality <ldac|ldac+|nocensure|standard>',
         '',
-        pal.primary('БИБЛИОТЕКА, СКАЧИВАНИЕ, ЭКВАЛАЙЗЕР И ВИД', bold: true),
+        pal.primary('БИБЛИОТЕКА, ИМПОРТ/ЭКСПОРТ, ЭКВАЛАЙЗЕР И СИСТЕМА', bold: true),
         '  /download <#|album|all|запрос>   /import <путь>      /library [фильтр]',
-        '  /fav [add|remove|#]              /playlists          /playlist <create|open|play|add|rename|delete>',
+        '  /fav [add|remove|#]              /history            /dedup (удалить дубли)',
+        '  /playlists                       /playlist <create|open|play|add|rename|delete>',
+        '  /export-playlist <id|#|"имя"> <файл.m3u8|.json>      /import-playlist <файл> [имя]',
         '  /stats [today|week|month|all]    /storage [clean|upgrade]',
+        '  /doctor                          /update [--apply]   Флаг --json для JSON-вывода',
         '  /eq [list|on|off|<id>|band <1-10> <dB>|preamp <dB>|norm|trim|save <имя>]',
-        '  /theme <glass|synthwave>         /profile <standard|personal|cli>',
+        '  /theme <glass|synthwave|oled|amber|chameleon>        /profile <standard|personal|cli>',
       ],
       palette: pal,
-      title: 'Справка Shirokiy CLI',
+      title: 'Справка Shirokiy CLI v$cliVersion',
     );
   }
+
+  Map<String, dynamic> _trackToJson(Track t) => <String, dynamic>{
+        'id': t.id,
+        'title': t.title,
+        'artist': t.artist,
+        'album': t.album,
+        'filePath': t.filePath,
+        'artworkPath': t.artworkPath,
+        'durationMs': t.durationMs,
+        'bitrateKbps': t.bitrateKbps,
+        'sourceUrl': t.sourceUrl,
+        'isRemote': t.isRemote,
+        'isStreamUrl': t.isStreamUrl,
+        'isCdLdac': t.isCdLdac,
+        'addedAt': t.addedAt.toUtc().toIso8601String(),
+      };
+
+  Map<String, dynamic> _remoteTrackToJson(RemoteTrack t) => <String, dynamic>{
+        'id': t.id,
+        'title': t.title,
+        'artist': t.artist,
+        'album': t.album,
+        'durationMs': t.durationMs,
+        'artworkUrl': t.artworkUrl,
+        'sourceId': t.sourceId,
+        'pageUrl': t.pageUrl,
+        'isRestoredTrack': t.isRestoredTrack,
+        'isUncensoredReplacement': t.isUncensoredReplacement,
+        'waveReason': t.waveReason,
+      };
+
+  Map<String, dynamic> _playlistToJson(Playlist p) => <String, dynamic>{
+        'id': p.id,
+        'name': p.name,
+        'description': p.description,
+        'artworkPath': p.artworkPath,
+        'trackCount': p.trackCount,
+        'createdAt': p.createdAt.toUtc().toIso8601String(),
+        'updatedAt': p.updatedAt.toUtc().toIso8601String(),
+      };
 }

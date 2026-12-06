@@ -9,7 +9,9 @@ enum VisualizerMode {
   liquidPrism,
   dualVu,
   crimsonPulse,
-  minimalSpecs;
+  minimalSpecs,
+  mirrorWave,
+  starfieldPrism;
 
   String get label => switch (this) {
         VisualizerMode.horizonPulse => 'Horizon Pulse',
@@ -18,6 +20,8 @@ enum VisualizerMode {
         VisualizerMode.dualVu => 'Dual VU Studio',
         VisualizerMode.crimsonPulse => 'Crimson Pulse',
         VisualizerMode.minimalSpecs => 'Studio Telemetry',
+        VisualizerMode.mirrorWave => 'Mirror Wave',
+        VisualizerMode.starfieldPrism => 'Starfield Prism',
       };
 
   VisualizerMode get next =>
@@ -32,7 +36,7 @@ enum VisualizerMode {
   }
 }
 
-/// Original 6-mode real-time terminal visualizer tuned for Shirokiy Studio TUI.
+/// 8-mode real-time terminal visualizer tuned for Shirokiy Studio 4.0 TUI.
 class StudioVisualizer {
   static const _blocks = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
   static const _brailleDots = [
@@ -58,8 +62,8 @@ class StudioVisualizer {
     _frame++;
     _stepEnergies(controller);
 
-    final w = innerWidth.clamp(20, 120);
-    final h = rows.clamp(4, 16);
+    final w = innerWidth.clamp(8, 160);
+    final h = rows.clamp(1, 24);
 
     return switch (mode) {
       VisualizerMode.horizonPulse => _renderBars(w, h, controller, pal, crimson: false),
@@ -68,6 +72,8 @@ class StudioVisualizer {
       VisualizerMode.dualVu => _renderDualVu(w, h, controller, pal),
       VisualizerMode.crimsonPulse => _renderBars(w, h, controller, pal, crimson: true),
       VisualizerMode.minimalSpecs => _renderTelemetry(w, h, controller, pal),
+      VisualizerMode.mirrorWave => _renderMirrorWave(w, h, controller, pal),
+      VisualizerMode.starfieldPrism => _renderStarfieldPrism(w, h, controller, pal),
     };
   }
 
@@ -244,7 +250,7 @@ class StudioVisualizer {
     PlayerController c,
     CliPalette pal,
   ) {
-    final meterW = (w - 14).clamp(10, 90);
+    final meterW = max(3, (w - 11).clamp(3, 90));
     String buildBar(String chLabel, double val) {
       final filled = (val.clamp(0.0, 1.0) * meterW).round();
       final db = val <= 0.01 ? -48.0 : (20 * log(val) / ln10).clamp(-48.0, 0.0);
@@ -264,15 +270,28 @@ class StudioVisualizer {
         }
       }
       sb.write(' ${pal.muted('${db.toStringAsFixed(0).padLeft(3)} dB')}');
-      return sb.toString();
+      final raw = sb.toString();
+      return CliConsole.visibleLength(raw) > w
+          ? CliConsole.truncateVisible(raw, w)
+          : raw;
     }
 
     final lines = <String>[
       buildBar('L', _vuL),
       buildBar('R', _vuR),
       pal.dim('─' * w),
-      ..._renderBars(w, max(1, h - 3), c, pal, crimson: c.qualityMode.isNoCensure),
+      if (h > 3)
+        ..._renderBars(
+          w,
+          h - 3,
+          c,
+          pal,
+          crimson: c.qualityMode.isNoCensure,
+        ),
     ];
+    while (lines.length < h) {
+      lines.add('');
+    }
     return lines.take(h).toList();
   }
 
@@ -296,7 +315,217 @@ class StudioVisualizer {
     while (lines.length < h) {
       lines.add('');
     }
-    return lines.take(h).toList();
+    return lines
+        .take(h)
+        .map(
+          (l) => CliConsole.visibleLength(l) > w
+              ? CliConsole.truncateVisible(l, w)
+              : l,
+        )
+        .toList();
+  }
+
+  List<String> _renderMirrorWave(
+    int w,
+    int h,
+    PlayerController c,
+    CliPalette pal,
+  ) {
+    final totalSubH = h * 2;
+    final centerSub = totalSubH / 2.0;
+    final playing = c.isPlaying && c.currentTrack != null && !c.isResolving;
+    final t = (c.positionMs / 1000.0) + _frame * 0.11;
+    final amps = List<double>.filled(w, 0.0);
+    final peaks = List<double>.filled(w, 0.0);
+
+    for (var x = 0; x < w; x++) {
+      final symNorm = w <= 1
+          ? 0.0
+          : ((x - (w - 1) * 0.5).abs() / max(1.0, w * 0.5)).clamp(0.0, 1.0);
+      final idx = (symNorm * (_levels.length * 0.8)).floor().clamp(0, _levels.length - 1);
+      final ripple = playing
+          ? 0.74 + 0.26 * sin(t * 5.2 - symNorm * 8.4)
+          : 0.65 + 0.35 * sin(_frame * 0.10 - x * 0.22);
+      final amp = (_levels[idx] * ripple).clamp(0.04, 1.0);
+      amps[x] = amp;
+      peaks[x] = (_peaks[idx] * 0.96).clamp(amp, 1.0);
+    }
+
+    final out = <String>[];
+    final maxHalf = max(0.5, centerSub - 0.12);
+    for (var row = 0; row < h; row++) {
+      final sb = StringBuffer();
+      int? prevR, prevG, prevB;
+
+      void writeCell(int r, int g, int b, String ch) {
+        if (!CliConsole.ansi) {
+          sb.write(ch);
+          return;
+        }
+        if (prevR != r || prevG != g || prevB != b) {
+          sb.write('\x1B[38;2;$r;$g;${b}m');
+          prevR = r;
+          prevG = g;
+          prevB = b;
+        }
+        sb.write(ch);
+      }
+
+      for (var x = 0; x < w; x++) {
+        final halfSub = amps[x] * maxHalf;
+        final peakSub = peaks[x] * maxHalf;
+        final topDist = ((row * 2 + 0.5) - centerSub).abs();
+        final botDist = ((row * 2 + 1.5) - centerSub).abs();
+        final topOn = topDist <= halfSub;
+        final botOn = botDist <= halfSub;
+        final topPeak = !topOn &&
+            peaks[x] > amps[x] + 0.05 &&
+            (topDist - peakSub).abs() <= 0.6;
+        final botPeak = !botOn &&
+            peaks[x] > amps[x] + 0.05 &&
+            (botDist - peakSub).abs() <= 0.6;
+
+        if (topOn || botOn) {
+          final ch = (topOn && botOn) ? '█' : (topOn ? '▀' : '▄');
+          final radial = ((min(topDist, botDist)) / max(1.0, centerSub)).clamp(0.0, 1.0);
+          final (r0, g0, b0) = _gradColor(pal, radial, x / max(1, w - 1));
+          // Core glow toward accent/bright near center axis.
+          final coreMix = (1.0 - radial) * 0.42;
+          final r = (r0 + (pal.ar - r0) * coreMix).round().clamp(0, 255);
+          final g = (g0 + (pal.ag - g0) * coreMix).round().clamp(0, 255);
+          final b = (b0 + (pal.ab - b0) * coreMix).round().clamp(0, 255);
+          writeCell(r, g, b, ch);
+        } else if (topPeak || botPeak) {
+          writeCell(255, 228, 138, topPeak ? '▀' : '▄');
+        } else if (((row * 2 + 1.0) - centerSub).abs() < 1.05) {
+          writeCell(pal.br, pal.bg, pal.bb, '─');
+        } else {
+          if (prevR != null) {
+            sb.write('\x1B[0m');
+            prevR = prevG = prevB = null;
+          }
+          sb.write(' ');
+        }
+      }
+      if (CliConsole.ansi && prevR != null) {
+        sb.write('\x1B[0m');
+      }
+      out.add(sb.toString());
+    }
+    return out;
+  }
+
+  List<String> _renderStarfieldPrism(
+    int w,
+    int h,
+    PlayerController c,
+    CliPalette pal,
+  ) {
+    final glyphs = List.generate(h, (_) => List<String>.filled(w, ' '));
+    final colors = List.generate(h, (_) => List<(int, int, int)?>.filled(w, null));
+
+    final cx = (w - 1) / 2.0;
+    final cy = (h - 1) / 2.0;
+    final energy = ((_vuL + _vuR) * 0.5).clamp(0.04, 1.0);
+    final playing = c.isPlaying && c.currentTrack != null && !c.isResolving;
+    final speedMult = playing ? (0.45 + 1.35 * energy) : 0.20;
+
+    // Layer 1: 3D parallax starfield
+    const starCount = 36;
+    for (var s = 0; s < starCount; s++) {
+      final angle = s * 2.399963 + sin(s * 1.7) * 0.3;
+      final starSpeed = 0.018 + (s % 5) * 0.006;
+      final z = 1.0 - (((_frame * starSpeed * speedMult) + (s * 0.137)) % 1.0);
+      final proj = (1.0 - z) / max(0.14, z);
+      final sx = (cx + cos(angle) * proj * (w * 0.28)).round();
+      final sy = (cy + sin(angle) * proj * (h * 0.26)).round();
+      if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
+
+      final prox = (1.0 - z).clamp(0.0, 1.0);
+      final String ch;
+      final (int, int, int) rgb;
+      if (z < 0.24) {
+        ch = '✦';
+        rgb = (
+          min(255, (pal.ar * 0.4 + 245 * 0.6).round()),
+          min(255, (pal.ag * 0.4 + 248 * 0.6).round()),
+          min(255, (pal.ab * 0.4 + 255 * 0.6).round()),
+        );
+      } else if (z < 0.52) {
+        ch = '✧';
+        rgb = _gradColor(pal, prox, (s % 7) / 6.0);
+      } else {
+        ch = '·';
+        rgb = (
+          (pal.br * 0.85).round().clamp(55, 220),
+          (pal.bg * 0.85).round().clamp(55, 220),
+          (pal.bb * 0.95).round().clamp(65, 235),
+        );
+      }
+      glyphs[sy][sx] = ch;
+      colors[sy][sx] = rgb;
+    }
+
+    // Layer 2: Audio-reactive crystalline prism perimeter
+    const ringPoints = 48;
+    final rot = _frame * (playing ? 0.055 : 0.015);
+    for (var i = 0; i < ringPoints; i++) {
+      final theta = (i / ringPoints) * 2.0 * pi + rot;
+      final lvlIdx = (i * _levels.length ~/ ringPoints).clamp(0, _levels.length - 1);
+      final lvl = _levels[lvlIdx];
+      final sectorAngle = ((theta % (pi * 0.5)) - pi * 0.25).abs();
+      final octMod = 1.0 / cos(sectorAngle).clamp(0.68, 1.0);
+      final radNorm = (0.28 + 0.56 * lvl) * octMod * 0.72;
+      final px = (cx + cos(theta) * radNorm * (w * 0.36)).round();
+      final py = (cy + sin(theta) * radNorm * (h * 0.46)).round();
+      if (px < 0 || px >= w || py < 0 || py >= h) continue;
+
+      glyphs[py][px] = lvl > 0.54 ? '◆' : '◇';
+      final (r0, g0, b0) = _gradColor(pal, i / ringPoints, lvl);
+      final boost = lvl > 0.54 ? 1.15 : 0.95;
+      colors[py][px] = (
+        (r0 * boost).round().clamp(40, 255),
+        (g0 * boost).round().clamp(40, 255),
+        (b0 * boost).round().clamp(50, 255),
+      );
+    }
+
+    // Center prism core
+    final coreX = cx.round().clamp(0, w - 1);
+    final coreY = cy.round().clamp(0, h - 1);
+    glyphs[coreY][coreX] = (playing && energy > 0.32) ? '◈' : '◇';
+    colors[coreY][coreX] = (pal.ar, pal.ag, pal.ab);
+
+    final out = <String>[];
+    for (var row = 0; row < h; row++) {
+      final sb = StringBuffer();
+      int? prevR, prevG, prevB;
+      for (var col = 0; col < w; col++) {
+        final ch = glyphs[row][col];
+        final rgb = colors[row][col];
+        if (!CliConsole.ansi || rgb == null) {
+          if (CliConsole.ansi && prevR != null) {
+            sb.write('\x1B[0m');
+            prevR = prevG = prevB = null;
+          }
+          sb.write(ch);
+        } else {
+          final (r, g, b) = rgb;
+          if (prevR != r || prevG != g || prevB != b) {
+            sb.write('\x1B[38;2;$r;$g;${b}m');
+            prevR = r;
+            prevG = g;
+            prevB = b;
+          }
+          sb.write(ch);
+        }
+      }
+      if (CliConsole.ansi && prevR != null) {
+        sb.write('\x1B[0m');
+      }
+      out.add(sb.toString());
+    }
+    return out;
   }
 
   (int, int, int) _gradColor(CliPalette pal, double yNorm, double xNorm) {

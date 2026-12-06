@@ -528,6 +528,115 @@ class TerminalCoverRenderer {
   ];
   static const String clearKittyGraphics = '\x1B_Ga=d,d=A,q=2\x1B\\';
 
+  /// Samples vibrant pixels from [bmp] weighted by saturation and luminance
+  /// using a 24-bin hue histogram, with a bright harmonic fallback when
+  /// the artwork is grayscale or dark.
+  static (int, int, int) extractAccentRgb(CoverBitmap bmp) {
+    if (bmp.width <= 0 || bmp.height <= 0 || bmp.rgb.length < 3) {
+      return (148, 206, 250);
+    }
+
+    const bins = 24;
+    final binW = List<double>.filled(bins, 0.0);
+    final binR = List<double>.filled(bins, 0.0);
+    final binG = List<double>.filled(bins, 0.0);
+    final binB = List<double>.filled(bins, 0.0);
+
+    final stepX = max(1, bmp.width ~/ 48);
+    final stepY = max(1, bmp.height ~/ 48);
+
+    for (var y = 0; y < bmp.height; y += stepY) {
+      for (var x = 0; x < bmp.width; x += stepX) {
+        final px = bmp.sample(x, y);
+        final r = px.r;
+        final g = px.g;
+        final b = px.b;
+        final maxC = max(r, max(g, b));
+        final minC = min(r, min(g, b));
+        final delta = maxC - minC;
+        if (maxC < 24 || delta == 0) continue;
+
+        final sat = delta / maxC;
+        final luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        if (sat < 0.14 || luma < 0.08 || luma > 0.96) continue;
+
+        double hue;
+        if (maxC == r) {
+          hue = 60.0 * (((g - b) / delta) % 6.0);
+        } else if (maxC == g) {
+          hue = 60.0 * (((b - r) / delta) + 2.0);
+        } else {
+          hue = 60.0 * (((r - g) / delta) + 4.0);
+        }
+        if (hue < 0) hue += 360.0;
+
+        final bin = (hue / 15.0).floor().clamp(0, bins - 1);
+        final lumScore = (1.0 - (luma - 0.54).abs() * 1.45).clamp(0.12, 1.0);
+        final w = pow(sat, 1.6) * lumScore;
+
+        binW[bin] += w;
+        binR[bin] += r * w;
+        binG[bin] += g * w;
+        binB[bin] += b * w;
+      }
+    }
+
+    var bestBin = -1;
+    var bestWeight = 0.2;
+    for (var i = 0; i < bins; i++) {
+      if (binW[i] > bestWeight) {
+        bestWeight = binW[i];
+        bestBin = i;
+      }
+    }
+
+    if (bestBin < 0) {
+      final avg = (bmp.avgR + bmp.avgG + bmp.avgB) / 3.0;
+      final shift = ((avg - 128.0) * 0.14).round();
+      return (
+        (148 + shift).clamp(124, 192),
+        (206 + shift).clamp(180, 232),
+        252,
+      );
+    }
+
+    final prevBin = (bestBin - 1 + bins) % bins;
+    final nextBin = (bestBin + 1) % bins;
+    var totalW = binW[bestBin];
+    var sumR = binR[bestBin];
+    var sumG = binG[bestBin];
+    var sumB = binB[bestBin];
+    for (final nb in [prevBin, nextBin]) {
+      if (binW[nb] > 0.0) {
+        const nbFactor = 0.35;
+        totalW += binW[nb] * nbFactor;
+        sumR += binR[nb] * nbFactor;
+        sumG += binG[nb] * nbFactor;
+        sumB += binB[nb] * nbFactor;
+      }
+    }
+
+    var rr = (sumR / totalW).round().clamp(0, 255);
+    var gg = (sumG / totalW).round().clamp(0, 255);
+    var bb = (sumB / totalW).round().clamp(0, 255);
+
+    final maxOut = max(rr, max(gg, bb));
+    if (maxOut < 135 && maxOut > 0) {
+      final scale = 155.0 / maxOut;
+      rr = (rr * scale).round().clamp(0, 255);
+      gg = (gg * scale).round().clamp(0, 255);
+      bb = (bb * scale).round().clamp(0, 255);
+    }
+    final outLuma = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+    if (outLuma < 105) {
+      final lift = ((105.0 - outLuma) / max(1.0, 240.0 - outLuma)).clamp(0.0, 0.7);
+      rr = (rr + (240 - rr) * lift).round().clamp(0, 255);
+      gg = (gg + (244 - gg) * lift).round().clamp(0, 255);
+      bb = (bb + (252 - bb) * lift).round().clamp(0, 255);
+    }
+    return (rr, gg, bb);
+  }
+
   String _lastSeed = '';
   int _assembleStep = 18;
   String _lastSixelKey = '';

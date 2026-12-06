@@ -151,10 +151,49 @@ class CliConsole {
     return '$prefix$text\x1B[0m';
   }
 
-  static CliPalette paletteFor(CliDesignTheme theme) =>
-      theme == CliDesignTheme.synthwave
-          ? CliPalette.synthwave
-          : CliPalette.liquidGlass;
+  static CliPalette paletteFor(
+    CliDesignTheme theme, {
+    (int, int, int)? dynamicAccent,
+  }) {
+    return switch (theme) {
+      CliDesignTheme.liquidGlass => CliPalette.liquidGlass,
+      CliDesignTheme.synthwave => CliPalette.synthwave,
+      CliDesignTheme.oledMidnight => CliPalette.oledMidnight,
+      CliDesignTheme.amberHifi => CliPalette.amberHifi,
+      CliDesignTheme.chameleon => dynamicAccent != null
+          ? CliPalette.fromAccentRgb(
+              dynamicAccent.$1,
+              dynamicAccent.$2,
+              dynamicAccent.$3,
+            )
+          : const CliPalette(
+              name: 'Chameleon',
+              pr: 172, pg: 230, pb: 255,
+              sr: 144, sg: 168, sb: 255,
+              ar: 96, ag: 238, ab: 255,
+              br: 118, bg: 148, bb: 182,
+            ),
+    };
+  }
+
+  static String _lastWindowTitle = '';
+
+  static void setWindowTitle(String title) {
+    if (!_ansiEnabled) return;
+    try {
+      if (!stdout.hasTerminal) return;
+    } catch (_) {
+      return;
+    }
+    final clean = title
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (clean.isEmpty || clean == _lastWindowTitle) return;
+    _lastWindowTitle = clean;
+    final clipped = truncate(clean, 120);
+    stdout.write('\x1B]0;$clipped\x07');
+  }
 
   static String qualityBadge(AudioQualityMode mode, CliPalette pal) {
     return switch (mode) {
@@ -191,6 +230,168 @@ class CliConsole {
     final left = filled > 0 ? '━' * filled : '';
     final right = width - filled > 0 ? '─' * (width - filled) : '';
     return '${pal.accent(left)}${pal.bright('●')}${pal.dim(right)}';
+  }
+
+  static const List<String> _spinnerFrames = [
+    '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏',
+  ];
+
+  static const List<String> _meterGlyphs = [
+    '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█',
+  ];
+
+  static String spinnerFrame(int tick) =>
+      _spinnerFrames[((tick % _spinnerFrames.length) + _spinnerFrames.length) %
+          _spinnerFrames.length];
+
+  static String gradientProgressBar(
+    int posMs,
+    int durMs,
+    CliPalette pal, {
+    int width = 32,
+    int bufferedMs = 0,
+    bool live = false,
+    int frameTick = 0,
+  }) {
+    if (width <= 0) return '';
+    final w = width.clamp(1, 200);
+    final sb = StringBuffer();
+    int? prevR, prevG, prevB;
+    bool prevBold = false;
+
+    void writeCell(int r, int g, int b, String ch, {bool isBold = false}) {
+      if (!_ansiEnabled) {
+        sb.write(ch);
+        return;
+      }
+      if (prevR != r || prevG != g || prevB != b || prevBold != isBold) {
+        if (prevBold && !isBold) {
+          sb.write('\x1B[0;38;2;$r;$g;${b}m');
+        } else {
+          final prefix = isBold ? '\x1B[1;38;2;' : '\x1B[38;2;';
+          sb.write('$prefix$r;$g;${b}m');
+        }
+        prevR = r;
+        prevG = g;
+        prevB = b;
+        prevBold = isBold;
+      }
+      sb.write(ch);
+    }
+
+    if (live) {
+      final period = max(1, (w - 1) * 2);
+      final rawPhase = w <= 1 ? 0 : (frameTick.abs() % period);
+      final center = w <= 1
+          ? 0.0
+          : (rawPhase <= w - 1 ? rawPhase : period - rawPhase).toDouble();
+      final centerIdx = center.round().clamp(0, w - 1);
+
+      for (var i = 0; i < w; i++) {
+        if (i == centerIdx) {
+          writeCell(245, 250, 255, '◉', isBold: true);
+          continue;
+        }
+        final dist = (i - center).abs();
+        final wave = 0.5 + 0.5 * sin(frameTick * 0.35 - i * 0.42);
+        if (dist <= 2.5 || wave > 0.72) {
+          final mix = (i / max(1, w - 1)).clamp(0.0, 1.0);
+          final r = (pal.pr + (pal.ar - pal.pr) * mix).round().clamp(0, 255);
+          final g = (pal.pg + (pal.ag - pal.pg) * mix).round().clamp(0, 255);
+          final b = (pal.pb + (pal.ab - pal.pb) * mix).round().clamp(0, 255);
+          writeCell(r, g, b, '━');
+        } else if (dist <= 5.2 || wave > 0.42) {
+          final r = (pal.sr * 0.65 + pal.br * 0.35).round().clamp(50, 255);
+          final g = (pal.sg * 0.65 + pal.bg * 0.35).round().clamp(50, 255);
+          final b = (pal.sb * 0.65 + pal.bb * 0.35).round().clamp(60, 255);
+          writeCell(r, g, b, '╍');
+        } else {
+          writeCell(90, 98, 118, '─');
+        }
+      }
+      if (_ansiEnabled) sb.write('\x1B[0m');
+      return sb.toString();
+    }
+
+    if (w == 1) {
+      return pal.bright('◉', bold: true);
+    }
+
+    final ratio = durMs > 0 ? (posMs / durMs).clamp(0.0, 1.0) : 0.0;
+    final thumbIdx = (ratio * (w - 1)).round().clamp(0, w - 1);
+    final bufEndMs = durMs > 0
+        ? (posMs.clamp(0, durMs) + max(0, bufferedMs)).clamp(0, durMs)
+        : 0;
+    final bufIdx = durMs > 0
+        ? ((bufEndMs / durMs) * (w - 1)).round().clamp(thumbIdx, w - 1)
+        : thumbIdx;
+
+    for (var i = 0; i < w; i++) {
+      if (i < thumbIdx) {
+        final t = thumbIdx <= 1 ? 1.0 : i / (thumbIdx - 1);
+        final r = (pal.pr + (pal.ar - pal.pr) * t).round().clamp(0, 255);
+        final g = (pal.pg + (pal.ag - pal.pg) * t).round().clamp(0, 255);
+        final b = (pal.pb + (pal.ab - pal.pb) * t).round().clamp(0, 255);
+        writeCell(r, g, b, '━');
+      } else if (i == thumbIdx) {
+        final tr = min(255, (pal.ar * 0.35 + 245 * 0.65).round());
+        final tg = min(255, (pal.ag * 0.35 + 250 * 0.65).round());
+        final tb = min(255, (pal.ab * 0.35 + 255 * 0.65).round());
+        writeCell(tr, tg, tb, '◉', isBold: true);
+      } else if (bufferedMs > 0 && i <= bufIdx) {
+        final shimmer =
+            0.88 + 0.28 * (0.5 + 0.5 * sin(frameTick * 0.42 - i * 0.55));
+        final r = (pal.br * shimmer + 24).round().clamp(72, 235);
+        final g = (pal.bg * shimmer + 28).round().clamp(76, 238);
+        final b = (pal.bb * shimmer + 34).round().clamp(88, 245);
+        writeCell(r, g, b, '╍');
+      } else {
+        writeCell(90, 98, 118, '─');
+      }
+    }
+    if (_ansiEnabled) sb.write('\x1B[0m');
+    return sb.toString();
+  }
+
+  static String volumeMeter(
+    double volume,
+    CliPalette pal, {
+    bool muted = false,
+    int bars = 8,
+  }) {
+    final count = bars.clamp(1, 32);
+    final v = volume.clamp(0.0, 1.0);
+    final active = muted || v <= 0.001
+        ? 0
+        : (v * count).round().clamp(1, count);
+    final sb = StringBuffer();
+    for (var i = 0; i < count; i++) {
+      final glyphIdx = (((i + 1) * _meterGlyphs.length) / count)
+              .ceil()
+              .clamp(1, _meterGlyphs.length) -
+          1;
+      final glyph = _meterGlyphs[glyphIdx];
+      if (i < active) {
+        final ratio = count <= 1 ? 1.0 : i / (count - 1);
+        if (ratio > 0.85) {
+          sb.write(rgb(255, 92, 118, glyph));
+        } else if (ratio > 0.68) {
+          sb.write(rgb(255, 204, 80, glyph));
+        } else {
+          final t = (ratio / 0.68).clamp(0.0, 1.0);
+          final r = (pal.pr + (pal.ar - pal.pr) * t).round().clamp(0, 255);
+          final g = (pal.pg + (pal.ag - pal.pg) * t).round().clamp(0, 255);
+          final b = (pal.pb + (pal.ab - pal.pb) * t).round().clamp(0, 255);
+          sb.write(rgb(r, g, b, glyph));
+        }
+      } else {
+        sb.write(pal.dim(glyph));
+      }
+    }
+    if (muted) {
+      sb.write(' ${pal.crimson('[MUTE]', bold: true)}');
+    }
+    return sb.toString();
   }
 
   static void box(
@@ -296,10 +497,10 @@ class CliPalette {
 
   static const liquidGlass = CliPalette(
     name: 'Liquid Glass',
-    pr: 112, pg: 214, pb: 255,
-    sr: 162, sg: 155, sb: 254,
-    ar: 86, ag: 227, ab: 245,
-    br: 74, bg: 112, bb: 148,
+    pr: 172, pg: 230, pb: 255,
+    sr: 144, sg: 168, sb: 255,
+    ar: 96, ag: 238, ab: 255,
+    br: 118, bg: 148, bb: 182,
   );
 
   static const synthwave = CliPalette(
@@ -309,6 +510,162 @@ class CliPalette {
     ar: 255, ag: 140, ab: 66,
     br: 155, bg: 66, bb: 214,
   );
+
+  static const oledMidnight = CliPalette(
+    name: 'OLED Midnight',
+    pr: 220, pg: 236, pb: 255,
+    sr: 72, sg: 148, sb: 255,
+    ar: 90, ag: 215, ab: 255,
+    br: 56, bg: 84, bb: 128,
+  );
+
+  static const amberHifi = CliPalette(
+    name: 'Amber Hi-Fi',
+    pr: 255, pg: 190, pb: 70,
+    sr: 255, sg: 138, sb: 64,
+    ar: 255, ag: 224, ab: 122,
+    br: 152, bg: 106, bb: 52,
+  );
+
+  static CliPalette fromAccentRgb(
+    int r,
+    int g,
+    int b, {
+    String name = 'Chameleon',
+  }) {
+    final cr = r.clamp(0, 255);
+    final cg = g.clamp(0, 255);
+    final cb = b.clamp(0, 255);
+    final (hRaw, sRaw, lRaw) = _rgbToHsl(cr, cg, cb);
+
+    final monochrome = sRaw < 0.14;
+    final h = monochrome ? 204.0 : hRaw;
+    final baseS = monochrome ? 0.34 : sRaw.clamp(0.48, 0.92);
+    final baseL = lRaw.clamp(0.62, 0.78);
+
+    final (pr, pg, pb) = _ensureReadableRgb(
+      _hslToRgb(h, baseS, baseL),
+      minLuma: 150,
+    );
+    final (sr, sg, sb) = _ensureReadableRgb(
+      _hslToRgb(
+        (h + 40.0) % 360.0,
+        (baseS * 0.95).clamp(0.42, 0.90),
+        (baseL + 0.03).clamp(0.60, 0.80),
+      ),
+      minLuma: 144,
+    );
+    final (ar, ag, ab) = _ensureReadableRgb(
+      _hslToRgb(
+        (h - 28.0 + 360.0) % 360.0,
+        (baseS + 0.12).clamp(0.54, 0.96),
+        (baseL + 0.08).clamp(0.66, 0.84),
+      ),
+      minLuma: 162,
+    );
+    final (br, bg, bb) = _clampLumaRange(
+      _hslToRgb(h, (baseS * 0.58).clamp(0.20, 0.65), 0.48),
+      minLuma: 92,
+      maxLuma: 170,
+    );
+
+    return CliPalette(
+      name: name,
+      pr: pr, pg: pg, pb: pb,
+      sr: sr, sg: sg, sb: sb,
+      ar: ar, ag: ag, ab: ab,
+      br: br, bg: bg, bb: bb,
+    );
+  }
+
+  static double _luma(int r, int g, int b) => 0.299 * r + 0.587 * g + 0.114 * b;
+
+  static (int, int, int) _ensureReadableRgb(
+    (int, int, int) c, {
+    required double minLuma,
+  }) {
+    var (r, g, b) = c;
+    final l = _luma(r, g, b);
+    if (l >= minLuma) {
+      return (r.clamp(0, 255), g.clamp(0, 255), b.clamp(0, 255));
+    }
+    final denom = max(1.0, 250.0 - l);
+    final t = ((minLuma - l) / denom).clamp(0.0, 1.0);
+    r = (r + (248 - r) * t).round().clamp(0, 255);
+    g = (g + (250 - g) * t).round().clamp(0, 255);
+    b = (b + (255 - b) * t).round().clamp(0, 255);
+    return (r, g, b);
+  }
+
+  static (int, int, int) _clampLumaRange(
+    (int, int, int) c, {
+    required double minLuma,
+    required double maxLuma,
+  }) {
+    final (r0, g0, b0) = _ensureReadableRgb(c, minLuma: minLuma);
+    final l = _luma(r0, g0, b0);
+    if (l <= maxLuma) return (r0, g0, b0);
+    final scale = maxLuma / max(1.0, l);
+    return (
+      (r0 * scale).round().clamp(0, 255),
+      (g0 * scale).round().clamp(0, 255),
+      (b0 * scale).round().clamp(0, 255),
+    );
+  }
+
+  static (double, double, double) _rgbToHsl(int r, int g, int b) {
+    final rf = r / 255.0;
+    final gf = g / 255.0;
+    final bf = b / 255.0;
+    final maxC = max(rf, max(gf, bf));
+    final minC = min(rf, min(gf, bf));
+    final l = (maxC + minC) * 0.5;
+    final d = maxC - minC;
+    if (d < 1e-6) return (0.0, 0.0, l);
+    final s = l > 0.5 ? d / (2.0 - maxC - minC) : d / (maxC + minC);
+    double h;
+    if (maxC == rf) {
+      h = 60.0 * (((gf - bf) / d) % 6.0);
+    } else if (maxC == gf) {
+      h = 60.0 * (((bf - rf) / d) + 2.0);
+    } else {
+      h = 60.0 * (((rf - gf) / d) + 4.0);
+    }
+    if (h < 0) h += 360.0;
+    return (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+  }
+
+  static (int, int, int) _hslToRgb(double h, double s, double l) {
+    final c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    final hp = (h % 360.0) / 60.0;
+    final x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    final m = l - c * 0.5;
+    double rf = 0, gf = 0, bf = 0;
+    if (hp < 1.0) {
+      rf = c;
+      gf = x;
+    } else if (hp < 2.0) {
+      rf = x;
+      gf = c;
+    } else if (hp < 3.0) {
+      gf = c;
+      bf = x;
+    } else if (hp < 4.0) {
+      gf = x;
+      bf = c;
+    } else if (hp < 5.0) {
+      rf = x;
+      bf = c;
+    } else {
+      rf = c;
+      bf = x;
+    }
+    return (
+      ((rf + m) * 255.0).round().clamp(0, 255),
+      ((gf + m) * 255.0).round().clamp(0, 255),
+      ((bf + m) * 255.0).round().clamp(0, 255),
+    );
+  }
 
   String primary(String s, {bool bold = false}) =>
       CliConsole.rgb(pr, pg, pb, s, isBold: bold);

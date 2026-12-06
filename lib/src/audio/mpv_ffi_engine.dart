@@ -420,11 +420,59 @@ class MpvFfiEngine {
   }
 
   int get positionMs => positionMsOrNull ?? 0;
-  int get durationMs => ((getDouble('duration') ?? 0.0) * 1000).round();
+  int get durationMs {
+    final d = getDouble('duration');
+    if (d == null || !d.isFinite || d < 0) return 0;
+    return (d * 1000).round();
+  }
+
   bool get isPaused => getFlag('pause');
   bool get isIdle => getFlag('idle-active');
   bool get isEof => getFlag('eof-reached');
-  bool get isBuffering => getFlag('paused-for-cache');
+
+  bool get isBuffering {
+    if (_disposed) return false;
+    try {
+      if (getFlag('paused-for-cache')) return true;
+      return !isPaused && !isIdle && !isEof && getFlag('core-idle');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  int get cacheDurationMs {
+    if (_disposed) return 0;
+    try {
+      final sec = getDouble('demuxer-cache-duration');
+      if (sec == null || !sec.isFinite) return 0;
+      return (sec * 1000).round().clamp(0, 3600000);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  double? get audioBitrateKbps {
+    if (_disposed) return null;
+    try {
+      final bps = getDouble('audio-bitrate');
+      if (bps != null && bps.isFinite && bps > 0) {
+        return bps / 1000.0;
+      }
+      final raw = getPropertyString('audio-bitrate');
+      if (raw != null) {
+        final parsed = double.tryParse(raw.trim());
+        if (parsed != null && parsed.isFinite && parsed > 0) {
+          return parsed / 1000.0;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  void setMuted(bool muted) {
+    if (_disposed) return;
+    setFlag('mute', muted);
+  }
   int? get sampleRateHz => getDouble('audio-params/samplerate')?.round();
   String? get audioCodec => getPropertyString('audio-codec-name');
   String? get fileFormat => getPropertyString('file-format');

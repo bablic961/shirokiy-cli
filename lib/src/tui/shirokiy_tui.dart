@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import '../audio/equalizer_presets.dart';
+import '../audio/mpv_ffi_engine.dart';
 import '../cli/player_controller.dart';
 import '../cli/repl_shell.dart';
 import '../core/models.dart';
@@ -10,6 +11,7 @@ import '../services/lyrics_service.dart';
 import '../services/radio_service.dart';
 import '../terminal/win_console.dart';
 import '../terminal/win_tui_input.dart';
+import 'command_palette.dart';
 import 'discord_stream_window.dart';
 import 'studio_visualizer.dart';
 import 'terminal_cover_art.dart';
@@ -105,7 +107,7 @@ enum SearchScope {
       SearchScope.values[(index + 1) % SearchScope.values.length];
 }
 
-enum _InputPromptKind { none, search, command, newPlaylist }
+enum _InputPromptKind { none, search, command, newPlaylist, saveQueuePlaylist }
 
 class _DownloadEntry {
   _DownloadEntry(this.title, this.status);
@@ -148,6 +150,8 @@ class ShirokiyTui {
   final TerminalCoverRenderer _coverRenderer = TerminalCoverRenderer();
   final RadioService _radioService = RadioService();
   final WinTuiInput _input = WinTuiInput();
+  final CommandPaletteOverlay _commandPalette = CommandPaletteOverlay();
+  final QuickTrackFinderOverlay _quickFinder = QuickTrackFinderOverlay();
 
   StudioTab activeTab = StudioTab.wave;
   StudioStageView stageView = StudioStageView.split;
@@ -169,6 +173,10 @@ class ShirokiyTui {
   bool _showHelpModal = false;
   bool _showSettingsModal = false;
   int _settingsCursor = 0;
+  int _settingsScrollStart = 0;
+  bool _queueFocused = false;
+  int _queueCursor = 0;
+  int _queueScrollStart = 0;
   bool _showStoragePanel = false;
   int _eqBandIdx = 0;
   int _frameTick = 0;
@@ -187,9 +195,39 @@ class ShirokiyTui {
     (name: 'auto', description: 'Авто (система)'),
   ];
 
+  // Dynamic mouse hitboxes (updated every frame)
+  final List<({int x0, int x1, StudioTab tab})> _tabHitboxes = [];
+  ({int y, int x0, int x1})? _stageBadgeHitbox;
+  ({int y, int x0, int x1})? _paletteBtnHitbox;
+  ({int y, int x0, int x1})? _finderBtnHitbox;
+  ({int y, int x0, int x1})? _settingsBtnHitbox;
+  int _rightPaneStartX = -1;
+  int _rightPaneEndX = -1;
+  int _stageHeaderY = -1;
+  int _companionHeaderY = -1;
+  int _companionBodyTopY = -1;
+  int _companionBodyBotY = -1;
+  final List<({int x0, int x1, CompanionPane pane})> _companionTabHitboxes = [];
+  int _seekRowY = -1;
+  int _seekBarStartX = -1;
+  int _seekBarWidth = 0;
+  ({int x0, int x1})? _prevBtnHitbox;
+  ({int x0, int x1})? _playBtnHitbox;
+  ({int x0, int x1})? _nextBtnHitbox;
+  ({int x0, int x1})? _muteBtnHitbox;
+  ({int x0, int x1})? _volBarHitbox;
+
+  // Dynamic Chameleon theme cache & idle render cache
+  CliPalette _activePalette = CliPalette.liquidGlass;
+  String? _chameleonCacheKey;
+  CoverBitmap? _chameleonLastBmp;
+  (int, int, int)? _chameleonAccent;
+  String? _lastWrittenFrame;
+  bool _forceClearNextFrame = false;
+
   // Async state
   String _toast =
-      'Shirokiy Studio 3.0 • s Сцена/Mini • o Настройки • G Графика • e 3D/Эффект • ? Клавиши';
+      'Shirokiy Studio 4.0 • Ctrl+K Палитра • Ctrl+F Поиск • q Очередь • s Сцена • o Настр. • ? Клавиши';
   bool _isBusy = false;
   bool _quitRequested = false;
 
@@ -223,7 +261,72 @@ class ShirokiyTui {
   final Map<String, String?> _fallbackArtCache = {};
   final Set<String> _fallbackArtInFlight = {};
 
-  CliPalette get pal => CliConsole.paletteFor(controller.designTheme);
+  CliPalette get pal => _resolveActivePalette();
+
+  CliPalette _resolveActivePalette() {
+    if (controller.designTheme != CliDesignTheme.chameleon) {
+      return CliConsole.paletteFor(controller.designTheme);
+    }
+    final accent = _resolveChameleonAccent();
+    return CliConsole.paletteFor(
+      CliDesignTheme.chameleon,
+      dynamicAccent: accent,
+    );
+  }
+
+  (int, int, int) _resolveChameleonAccent() {
+    final t = controller.currentTrack;
+    var art = t?.artworkPath?.trim();
+    if (art != null &&
+        art.isNotEmpty &&
+        !art.startsWith('http://') &&
+        !art.startsWith('https://') &&
+        !File(art).existsSync()) {
+      art = null;
+    }
+    if (t != null && !t.isStreamUrl && (art == null || art.isEmpty)) {
+      art = _fallbackArtCache['${t.artist}|${t.title}'];
+    }
+    final seedKey = t == null
+        ? 'shirokiy_idle_${controller.profile.name}'
+        : '${t.id}|${t.artist}|${t.title}|${art ?? ''}|${controller.liveIcyTitle ?? ''}';
+
+    if (art != null && art.isNotEmpty) {
+      _coverCache.prefetch(art, 320, 320, highPriority: true);
+      final cached =
+          _coverCache.getBaseCached(art) ?? _coverCache.getCached(art, 48, 48);
+      if (cached != null) {
+        final key = '$seedKey|art';
+        if (_chameleonCacheKey == key &&
+            identical(_chameleonLastBmp, cached) &&
+            _chameleonAccent != null) {
+          return _chameleonAccent!;
+        }
+        final rgb = TerminalCoverRenderer.extractAccentRgb(cached);
+        _chameleonCacheKey = key;
+        _chameleonLastBmp = cached;
+        _chameleonAccent = rgb;
+        return rgb;
+      }
+    }
+
+    final fbKey = '$seedKey|fb|${controller.qualityMode.isNoCensure}';
+    if (_chameleonCacheKey == fbKey && _chameleonAccent != null) {
+      return _chameleonAccent!;
+    }
+    final fb = _coverCache.proceduralFallback(
+      seedKey,
+      CliPalette.liquidGlass,
+      24,
+      24,
+      crimson: controller.qualityMode.isNoCensure,
+    );
+    final rgb = TerminalCoverRenderer.extractAccentRgb(fb);
+    _chameleonCacheKey = fbKey;
+    _chameleonLastBmp = fb;
+    _chameleonAccent = rgb;
+    return rgb;
+  }
 
   Future<void> dispatchEvent(TuiKeyEvent ev) => _handleKey(ev);
 
@@ -282,6 +385,28 @@ class ShirokiyTui {
       await _toggleDiscordWindow();
     }
 
+    // Restore previous studio session (non-blocking, paused ready for Space)
+    try {
+      if (controller.queue.isEmpty) {
+        final restored = controller.restoreSession(autoPlay: false);
+        if (restored.restored) {
+          if (restored.activeTabName != null) {
+            for (final t in StudioTab.values) {
+              if (t.name == restored.activeTabName) {
+                activeTab = t;
+                break;
+              }
+            }
+          }
+          if (restored.stageViewName != null) {
+            stageView = StudioStageView.fromStorage(restored.stageViewName);
+          }
+          _toast =
+              '↺ Сессия восстановлена (${controller.queue.length} т.) — Space продолжить';
+        }
+      }
+    } catch (_) {}
+
     // Kick off initial wave load cleanly in background if library exists
     if (_waveTracks.isEmpty) {
       unawaited(_loadWave(autoPlay: false));
@@ -299,6 +424,7 @@ class ShirokiyTui {
         try {
           keys = <TuiKeyEvent>[
             if (attachConsole) ..._input.pollKeys(),
+            if (controller.globalMediaKeys) ..._input.pollGlobalMediaKeys(),
             ..._discordWindow.pollInputEvents(),
           ];
         } catch (e) {
@@ -323,26 +449,42 @@ class ShirokiyTui {
           } catch (_) {}
         }
         if (attachConsole) {
+          _syncWindowTitle();
           try {
-            final modalActive = _showHelpModal || _showSettingsModal;
+            final modalActive = _isAnyModalOpen;
             final needsClear = lastView != stageView ||
                 lastModal != modalActive ||
                 lastStyle != _coverStyle ||
-                _input.windowResized;
+                _input.windowResized ||
+                _forceClearNextFrame;
             _input.windowResized = false;
+            _forceClearNextFrame = false;
             lastView = stageView;
             lastModal = modalActive;
             lastStyle = _coverStyle;
 
-            var frame =
-                renderFrameWithGraphics(CliConsole.width, CliConsole.height);
-            if (needsClear) {
-              final clearSeq = '${TerminalCoverRenderer.clearKittyGraphics}\x1B[2J';
-              frame = frame.startsWith('\x1B[?2026h')
-                  ? '\x1B[?2026h$clearSeq${frame.substring('\x1B[?2026h'.length)}'
-                  : '$clearSeq$frame';
+            final isAnimating = controller.isPlaying ||
+                controller.isResolving ||
+                controller.isBuffering ||
+                _isBusy;
+            final advanceTick =
+                isAnimating || keys.isNotEmpty || needsClear || _lastWrittenFrame == null;
+
+            var frame = _renderFrameWithGraphicsInternal(
+              CliConsole.width,
+              CliConsole.height,
+              advanceTick: advanceTick,
+            );
+            if (needsClear || frame != _lastWrittenFrame) {
+              _lastWrittenFrame = frame;
+              if (needsClear) {
+                final clearSeq = '${TerminalCoverRenderer.clearKittyGraphics}\x1B[2J';
+                frame = frame.startsWith('\x1B[?2026h')
+                    ? '\x1B[?2026h$clearSeq${frame.substring('\x1B[?2026h'.length)}'
+                    : '$clearSeq$frame';
+              }
+              stdout.write(frame);
             }
-            stdout.write(frame);
           } catch (e) {
             _toast = 'Сбой кадра: $e';
           }
@@ -357,6 +499,12 @@ class ShirokiyTui {
         );
       }
     } finally {
+      try {
+        controller.saveSession(
+          activeTabName: activeTab.name,
+          stageViewName: stageView.name,
+        );
+      } catch (_) {}
       await _discordWindow.close();
       if (attachConsole) {
         _input.detach();
@@ -391,9 +539,304 @@ class ShirokiyTui {
     );
   }
 
+  bool get _isAnyModalOpen =>
+      _showHelpModal ||
+      _showSettingsModal ||
+      _commandPalette.isOpen ||
+      _quickFinder.isOpen;
+
+  void _syncWindowTitle() {
+    final t = controller.currentTrack;
+    if (t == null) {
+      CliConsole.setWindowTitle('Shirokiy Studio 4.0');
+      return;
+    }
+    final icon = controller.isPlaying ? '▶' : '⏸';
+    if (controller.isLiveStream) {
+      final icy = controller.liveIcyTitle?.trim();
+      final label =
+          (icy != null && icy.isNotEmpty) ? '${t.title} ▸ $icy' : t.title;
+      CliConsole.setWindowTitle('$icon LIVE $label — Shirokiy Studio 4.0');
+    } else {
+      CliConsole.setWindowTitle(
+        '$icon ${t.artist} — ${t.title} • Shirokiy Studio 4.0',
+      );
+    }
+  }
+
+  static String _fmtOffsetMs(int ms) => ms > 0 ? '+$ms мс' : '$ms мс';
+
+  void _openCommandPalette() {
+    _showHelpModal = false;
+    _showSettingsModal = false;
+    _quickFinder.close();
+    _promptKind = _InputPromptKind.none;
+    _promptText = '';
+    _commandPalette.open(
+      buildStudioCommandActions(
+        controller: controller,
+        switchTab: _switchTab,
+        setStageView: (v) {
+          stageView = v;
+          controller.db.setSetting('cli_stage_view', stageView.name);
+        },
+        setVisualizerMode: (m) {
+          _visualizerMode = m;
+          controller.db.setSetting('cli_visualizer_mode', _visualizerMode.name);
+        },
+        cycleCoverStyle: () {
+          _coverStyle = _coverStyle.next;
+          controller.db.setSetting('cli_cover_style', _coverStyle.name);
+          _toast = 'Графика обложек: ${_coverStyle.label}';
+        },
+        cycleCoverFx: () {
+          _coverFx = _coverFx.next;
+          controller.db.setSetting('cli_cover_fx', _coverFx.name);
+          _toast = 'Эффект обложки: ${_coverFx.label}';
+        },
+        nextCompanionPane: () {
+          companionPane = companionPane.next;
+          _queueFocused = companionPane == CompanionPane.queue;
+          _toast = 'Панель: ${companionPane.label}';
+        },
+        toggleQueueFocus: _toggleQueueFocus,
+        openSettings: _openSettingsModal,
+        openHelp: () => _showHelpModal = true,
+        openQuickFinder: _openQuickFinder,
+        openSearchPrompt: () {
+          _promptKind = _InputPromptKind.search;
+          _promptText = _searchQuery;
+        },
+        saveQueueAsPlaylistPrompt: () {
+          _promptKind = _InputPromptKind.saveQueuePlaylist;
+          _promptText = 'Моя очередь';
+        },
+        toggleDiscordWindow: _toggleDiscordWindow,
+        scanLocalMusic: _scanLocalDeviceInBackground,
+        refreshWave: () => _loadWave(autoPlay: false),
+        dedupLibrary: () {
+          final rm = controller.db.removeDuplicateTracks();
+          _toast = rm > 0
+              ? '✓ Удалено дубликатов: $rm'
+              : '✓ Дубликатов в медиатеке не найдено';
+        },
+        cleanUnusedStorage: () {
+          final rm =
+              controller.downloadService.cleanUnusedArtworkAndMissingTracks();
+          _toast = 'Очищено $rm записей/обложек';
+        },
+        cycleProfile: () {
+          final nextProf = switch (controller.profile) {
+            LibraryProfile.standard => LibraryProfile.personal,
+            LibraryProfile.personal => LibraryProfile.cli,
+            LibraryProfile.cli => LibraryProfile.standard,
+          };
+          controller.switchProfile(nextProf);
+          _resetProfileViews();
+          _toast =
+              'Профиль: ${nextProf.label} (${controller.db.getAllTracks().length} т.)';
+        },
+        setToast: (msg) => _toast = msg,
+        requestQuit: () => _quitRequested = true,
+      ),
+    );
+  }
+
+  void _openQuickFinder() {
+    _showHelpModal = false;
+    _showSettingsModal = false;
+    _commandPalette.close();
+    _promptKind = _InputPromptKind.none;
+    _promptText = '';
+
+    final items = <QuickFinderItem>[];
+    final seenTrackKeys = <String>{};
+
+    final allTracks = controller.db.getAllTracks();
+    for (final t in allTracks) {
+      final k = '${t.artist.toLowerCase().trim()}|${t.title.toLowerCase().trim()}';
+      seenTrackKeys.add(k);
+      final qBadge = t.isCdLdac ? 'LDAC' : '${t.bitrateKbps ?? 320}k';
+      items.add(
+        QuickFinderItem(
+          kind: QuickFinderKind.track,
+          title: t.title,
+          subtitle: t.artist,
+          searchText: '${t.artist} ${t.title} ${t.album ?? ''}',
+          track: t,
+          badge: qBadge,
+        ),
+      );
+    }
+
+    for (final pl in controller.db.getAllPlaylists()) {
+      items.add(
+        QuickFinderItem(
+          kind: QuickFinderKind.playlist,
+          title: pl.name,
+          subtitle: 'Плейлист',
+          searchText: '${pl.name} ${pl.description ?? ''}',
+          playlist: pl,
+          badge: '${pl.trackCount} т.',
+        ),
+      );
+    }
+
+    for (final h in controller.db.getRecentHistoryTracks(limit: 20)) {
+      final k = '${h.artist.toLowerCase().trim()}|${h.title.toLowerCase().trim()}';
+      if (!seenTrackKeys.add(k)) continue;
+      items.add(
+        QuickFinderItem(
+          kind: QuickFinderKind.history,
+          title: h.title,
+          subtitle: h.artist,
+          searchText: '${h.artist} ${h.title} ${h.album ?? ''}',
+          track: h,
+          badge: 'История',
+        ),
+      );
+    }
+
+    for (final q in controller.db.getSearchHistory(limit: 15)) {
+      items.add(
+        QuickFinderItem(
+          kind: QuickFinderKind.searchQuery,
+          title: q,
+          subtitle: 'Повторить поиск',
+          searchText: q,
+          searchQuery: q,
+          badge: 'Запрос',
+        ),
+      );
+    }
+
+    _quickFinder.open(items);
+  }
+
+  void _toggleQueueFocus() {
+    _queueFocused = !_queueFocused;
+    if (_queueFocused) {
+      companionPane = CompanionPane.queue;
+      if (stageView != StudioStageView.split &&
+          stageView != StudioStageView.cinemaLyrics) {
+        stageView = StudioStageView.split;
+      }
+      _queueCursor = controller.queue.isEmpty
+          ? 0
+          : (controller.currentIndex >= 0 ? controller.currentIndex : 0)
+              .clamp(0, controller.queue.length - 1);
+      _toast =
+          'Очередь (${controller.queue.length} т.) • ↑/↓ • Enter • J/K двигать • Del уд. • C очист. • S сохр.';
+    } else {
+      _toast = 'Фокус возвращён на основную панель';
+    }
+  }
+
+  Future<void> _safeJumpToQueue(int idx) async {
+    if (idx < 0 || idx >= controller.queue.length) return;
+    try {
+      await controller.jumpTo(idx);
+      final t = controller.currentTrack;
+      if (t != null) {
+        _toast = '▶ ${t.artist} — ${t.title}';
+      }
+    } catch (e) {
+      _toast = 'Ошибка запуска из очереди: $e';
+    }
+  }
+
+  Future<void> _executeQuickFinderItem(
+    QuickFinderItem item, {
+    required bool playNow,
+    String searchTerm = '',
+  }) async {
+    if (searchTerm.isNotEmpty) {
+      controller.db.addSearchHistory(searchTerm);
+    }
+    if (playNow) {
+      switch (item.kind) {
+        case QuickFinderKind.track:
+        case QuickFinderKind.history:
+          final tr = item.track;
+          if (tr == null) return;
+          final lib = controller.db.getAllTracks();
+          final idx = lib.indexWhere((e) => e.id == tr.id);
+          if (idx >= 0) {
+            await _playLocalList(lib, idx);
+          } else {
+            await _playLocalList([tr], 0);
+          }
+        case QuickFinderKind.playlist:
+          final pl = item.playlist;
+          if (pl == null) return;
+          final tracks = controller.db.getTracksByPlaylist(pl.id);
+          _switchTab(StudioTab.playlists);
+          _openedLocalPlaylist = pl;
+          _openedLocalPlaylistTracks = tracks;
+          if (tracks.isNotEmpty) {
+            await _playLocalList(tracks, 0);
+          } else {
+            _toast = 'Плейлист «${pl.name}» пуст';
+          }
+        case QuickFinderKind.searchQuery:
+          final q = item.searchQuery ?? '';
+          if (q.isEmpty) return;
+          _searchQuery = q;
+          _searchScope = SearchScope.tracks;
+          _switchTab(StudioTab.search);
+          unawaited(_runSearch(q));
+      }
+    } else {
+      switch (item.kind) {
+        case QuickFinderKind.track:
+        case QuickFinderKind.history:
+          final tr = item.track;
+          if (tr == null) return;
+          controller.enqueueNext(tr);
+          _toast = 'Следующим: ${tr.title}';
+        case QuickFinderKind.playlist:
+          final pl = item.playlist;
+          if (pl == null) return;
+          final tracks = controller.db.getTracksByPlaylist(pl.id);
+          for (final tr in tracks.reversed) {
+            controller.enqueueNext(tr);
+          }
+          _toast = 'Плейлист «${pl.name}» добавлен следующим (${tracks.length} т.)';
+        case QuickFinderKind.searchQuery:
+          final q = item.searchQuery ?? '';
+          if (q.isNotEmpty) {
+            _quickFinder.close();
+            _searchQuery = q;
+            _searchScope = SearchScope.tracks;
+            _switchTab(StudioTab.search);
+            unawaited(_runSearch(q));
+          }
+      }
+    }
+  }
+
   Future<void> _handleKey(TuiKeyEvent ev) async {
     if (ev.key == TuiKey.ctrlC) {
       _quitRequested = true;
+      return;
+    }
+
+    if (ev.key == TuiKey.mediaPlayPause) {
+      controller.togglePlayPause();
+      _toast = controller.isPlaying ? '▶ Воспроизведение' : '⏸ Пауза';
+      return;
+    }
+    if (ev.key == TuiKey.mediaNext) {
+      await _safeNext();
+      return;
+    }
+    if (ev.key == TuiKey.mediaPrev) {
+      await _safePrevious();
+      return;
+    }
+    if (ev.key == TuiKey.mediaStop) {
+      controller.stop();
+      _toast = '⏹ Остановлено';
       return;
     }
 
@@ -401,6 +844,60 @@ class ShirokiyTui {
         ev.key == TuiKey.mouseWheelUp ||
         ev.key == TuiKey.mouseWheelDown) {
       await _handleMouseEvent(ev);
+      return;
+    }
+
+    if (ev.key == TuiKey.ctrlK || ev.key == TuiKey.ctrlP) {
+      if (_commandPalette.isOpen) {
+        _commandPalette.close();
+      } else {
+        _openCommandPalette();
+      }
+      return;
+    }
+
+    if (ev.key == TuiKey.ctrlF) {
+      if (_quickFinder.isOpen) {
+        _quickFinder.close();
+      } else {
+        _openQuickFinder();
+      }
+      return;
+    }
+
+    if (ev.key == TuiKey.ctrlL) {
+      _forceClearNextFrame = true;
+      companionPane = CompanionPane.lyrics;
+      _queueFocused = false;
+      _toast = 'Экран обновлён • Текст (LRCLIB)';
+      return;
+    }
+
+    if (_commandPalette.isOpen) {
+      final action = _commandPalette.handleKey(ev);
+      if (action != null) {
+        await action.onRun();
+      }
+      return;
+    }
+
+    if (_quickFinder.isOpen) {
+      final currentQuery = _quickFinder.query.trim();
+      final dec = _quickFinder.handleKey(ev);
+      if (dec.kind == QuickFinderDecisionKind.play && dec.item != null) {
+        await _executeQuickFinderItem(
+          dec.item!,
+          playNow: true,
+          searchTerm: currentQuery,
+        );
+      } else if (dec.kind == QuickFinderDecisionKind.queueNext &&
+          dec.item != null) {
+        await _executeQuickFinderItem(
+          dec.item!,
+          playNow: false,
+          searchTerm: currentQuery,
+        );
+      }
       return;
     }
 
@@ -449,6 +946,100 @@ class ShirokiyTui {
       return;
     }
 
+    if (_queueFocused) {
+      if (ev.key == TuiKey.escape || normCh == 'q') {
+        _queueFocused = false;
+        _toast = 'Фокус возвращён на основную панель';
+        return;
+      }
+      if (ev.key == TuiKey.up || normCh == 'k') {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor =
+              (_queueCursor - 1).clamp(0, controller.queue.length - 1);
+        }
+        return;
+      }
+      if (ev.key == TuiKey.down || normCh == 'j') {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor =
+              (_queueCursor + 1).clamp(0, controller.queue.length - 1);
+        }
+        return;
+      }
+      if (ev.key == TuiKey.home) {
+        _queueCursor = 0;
+        return;
+      }
+      if (ev.key == TuiKey.end) {
+        _queueCursor = max(0, controller.queue.length - 1);
+        return;
+      }
+      if (ev.key == TuiKey.pageUp) {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor =
+              (_queueCursor - 6).clamp(0, controller.queue.length - 1);
+        }
+        return;
+      }
+      if (ev.key == TuiKey.pageDown) {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor =
+              (_queueCursor + 6).clamp(0, controller.queue.length - 1);
+        }
+        return;
+      }
+      if (ev.key == TuiKey.enter) {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor = _queueCursor.clamp(0, controller.queue.length - 1);
+          unawaited(_safeJumpToQueue(_queueCursor));
+        }
+        return;
+      }
+      if (normCh == 'J') {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor = _queueCursor.clamp(0, controller.queue.length - 1);
+          if (controller.moveQueueItem(_queueCursor, _queueCursor + 1)) {
+            _queueCursor++;
+            _toast = 'Трек перемещён вниз (${_queueCursor + 1})';
+          }
+        }
+        return;
+      }
+      if (normCh == 'K') {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor = _queueCursor.clamp(0, controller.queue.length - 1);
+          if (controller.moveQueueItem(_queueCursor, _queueCursor - 1)) {
+            _queueCursor--;
+            _toast = 'Трек перемещён вверх (${_queueCursor + 1})';
+          }
+        }
+        return;
+      }
+      if (ev.key == TuiKey.delete) {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor = _queueCursor.clamp(0, controller.queue.length - 1);
+          final title = controller.queue[_queueCursor].title;
+          controller.removeFromQueue(_queueCursor);
+          _queueCursor = controller.queue.isEmpty
+              ? 0
+              : _queueCursor.clamp(0, controller.queue.length - 1);
+          _toast = 'Удалено из очереди: $title';
+        }
+        return;
+      }
+      if (normCh == 'C' || normCh == 'c') {
+        controller.clearQueue(keepCurrent: true);
+        _queueCursor = 0;
+        _toast = 'Очередь очищена';
+        return;
+      }
+      if (normCh == 'S') {
+        _promptKind = _InputPromptKind.saveQueuePlaylist;
+        _promptText = 'Моя очередь';
+        return;
+      }
+    }
+
     if (ev.key == TuiKey.escape && stageView != StudioStageView.split) {
       stageView = StudioStageView.split;
       controller.db.setSetting('cli_stage_view', stageView.name);
@@ -487,6 +1078,9 @@ class ShirokiyTui {
       case 'Q':
         _quitRequested = true;
         return;
+      case 'q':
+        _toggleQueueFocus();
+        return;
       case '?':
         _showHelpModal = true;
         return;
@@ -512,6 +1106,10 @@ class ShirokiyTui {
       case 's':
         stageView = stageView.next;
         controller.db.setSetting('cli_stage_view', stageView.name);
+        if (stageView != StudioStageView.split &&
+            stageView != StudioStageView.cinemaLyrics) {
+          _queueFocused = false;
+        }
         _toast = 'Вид сцены: ${stageView.label}';
         return;
       case 'G':
@@ -575,9 +1173,7 @@ class ShirokiyTui {
         }
         return;
       case 'T':
-        final nextTheme = controller.designTheme == CliDesignTheme.liquidGlass
-            ? CliDesignTheme.synthwave
-            : CliDesignTheme.liquidGlass;
+        final nextTheme = controller.designTheme.next;
         controller.setTheme(nextTheme);
         _toast = 'Тема: ${nextTheme.label}';
         return;
@@ -613,23 +1209,119 @@ class ShirokiyTui {
       case 'w' || 'W':
         await _toggleDiscordWindow();
         return;
+      case '[':
+        if (!(activeTab == StudioTab.equalizer &&
+            stageView == StudioStageView.split &&
+            !_queueFocused)) {
+          controller.adjustLyricsOffset(-250);
+          _toast = 'Синхр. текста: ${_fmtOffsetMs(controller.lyricsOffsetMs)}';
+          return;
+        }
+      case ']':
+        if (!(activeTab == StudioTab.equalizer &&
+            stageView == StudioStageView.split &&
+            !_queueFocused)) {
+          controller.adjustLyricsOffset(250);
+          _toast = 'Синхр. текста: ${_fmtOffsetMs(controller.lyricsOffsetMs)}';
+          return;
+        }
+      case '\\':
+        controller.resetLyricsOffset();
+        _toast = 'Синхр. текста сброшена (0 мс)';
+        return;
       case 'A':
+        if (stageView == StudioStageView.split &&
+            (activeTab == StudioTab.wave ||
+                activeTab == StudioTab.search ||
+                activeTab == StudioTab.artist ||
+                activeTab == StudioTab.library)) {
+          final tr = _selectedTrackForQueueAction();
+          if (tr != null) {
+            controller.enqueueEnd(tr);
+            _toast = 'Добавлено в очередь: ${tr.title}';
+            return;
+          }
+        }
         _toggleAbLoop();
         return;
       case 'a':
+        if (stageView == StudioStageView.split &&
+            (activeTab == StudioTab.wave ||
+                activeTab == StudioTab.search ||
+                activeTab == StudioTab.artist ||
+                activeTab == StudioTab.library ||
+                (activeTab == StudioTab.playlists &&
+                    _openedLocalPlaylist != null))) {
+          final tr = _selectedTrackForQueueAction();
+          if (tr != null) {
+            controller.enqueueEnd(tr);
+            _toast = 'Добавлено в очередь: ${tr.title}';
+            return;
+          }
+        }
         if (activeTab != StudioTab.playlists) {
           _toggleAbLoop();
           return;
+        }
+      case 'N':
+        if (activeTab != StudioTab.equalizer &&
+            stageView == StudioStageView.split) {
+          final tr = _selectedTrackForQueueAction();
+          if (tr != null) {
+            controller.enqueueNext(tr);
+            _toast = 'Следующим в очередь: ${tr.title}';
+            return;
+          }
         }
     }
 
     if (ev.key == TuiKey.tab) {
       companionPane = companionPane.next;
+      _queueFocused = companionPane == CompanionPane.queue;
       return;
     }
 
     // Tab-specific navigation & actions
     await _handleTabKey(ev);
+  }
+
+  Track? _selectedTrackForQueueAction() {
+    switch (activeTab) {
+      case StudioTab.wave:
+        if (_waveTracks.isEmpty) return null;
+        return _waveTracks[_clampIdx(_waveTracks.length)].toQueuedTrack();
+      case StudioTab.search:
+        final rt = _selectedRemoteTrack();
+        return rt?.toQueuedTrack(
+          fallbackAlbum: _openedRemotePlaylist?.title,
+          fallbackArt: _openedRemotePlaylist?.coverUrl,
+        );
+      case StudioTab.artist:
+        if (!_insideAlbumView || _albumTracks.isEmpty) return null;
+        return _albumTracks[_clampIdx(_albumTracks.length)].toQueuedTrack(
+          fallbackAlbum: controller.currentAlbum?.title,
+          fallbackArt: controller.currentAlbum?.coverUrl,
+        );
+      case StudioTab.library:
+        if ((_librarySubView == LibrarySubView.albums ||
+                _librarySubView == LibrarySubView.artists) &&
+            _openedLibraryGroup == null) {
+          return null;
+        }
+        final tracks = _filteredLibraryTracks();
+        if (tracks.isEmpty) return null;
+        return tracks[_clampIdx(tracks.length)];
+      case StudioTab.playlists:
+        if (_openedLocalPlaylist == null || _openedLocalPlaylistTracks.isEmpty) {
+          return null;
+        }
+        return _openedLocalPlaylistTracks[
+            _clampIdx(_openedLocalPlaylistTracks.length)];
+      case StudioTab.equalizer:
+      case StudioTab.stats:
+      case StudioTab.radio:
+        return null;
+    }
   }
 
   Future<void> _handlePromptKey(TuiKeyEvent ev) async {
@@ -672,6 +1364,11 @@ class ShirokiyTui {
       } else if (kind == _InputPromptKind.newPlaylist && text.isNotEmpty) {
         controller.db.createPlaylist(name: text);
         _toast = 'Плейлист «$text» создан';
+      } else if (kind == _InputPromptKind.saveQueuePlaylist && text.isNotEmpty) {
+        final pl = controller.saveQueueAsPlaylist(text);
+        _toast = pl != null
+            ? '✓ Очередь сохранена в плейлист «${pl.name}» (${pl.trackCount} т.)'
+            : 'Очередь пуста или содержит только радио';
       }
       return;
     }
@@ -853,6 +1550,14 @@ class ShirokiyTui {
       if (listLen > 0) _cursor = (_cursor + 8).clamp(0, listLen - 1);
       return;
     }
+    if (ev.key == TuiKey.home && activeTab != StudioTab.equalizer) {
+      _cursor = 0;
+      return;
+    }
+    if (ev.key == TuiKey.end && activeTab != StudioTab.equalizer) {
+      if (listLen > 0) _cursor = listLen - 1;
+      return;
+    }
 
     switch (activeTab) {
       case StudioTab.wave:
@@ -881,10 +1586,6 @@ class ShirokiyTui {
           _toggleFavoriteTrack(
             _waveTracks[_clampIdx(_waveTracks.length)].toQueuedTrack(),
           );
-        } else if (ch == 'q' && _waveTracks.isNotEmpty) {
-          final tr = _waveTracks[_clampIdx(_waveTracks.length)];
-          controller.enqueueEnd(tr.toQueuedTrack());
-          _toast = 'Добавлено в очередь: ${tr.title}';
         }
       case StudioTab.search:
         if (ev.key == TuiKey.left || ev.key == TuiKey.right) {
@@ -932,12 +1633,6 @@ class ShirokiyTui {
         } else if (ch == 'd') {
           final tr = _selectedRemoteTrack();
           if (tr != null) unawaited(_downloadRemote(tr));
-        } else if (ch == 'q') {
-          final tr = _selectedRemoteTrack();
-          if (tr != null) {
-            controller.enqueueEnd(tr.toQueuedTrack());
-            _toast = 'Добавлено в очередь: ${tr.title}';
-          }
         } else if (ch == 'f') {
           final tr = _selectedRemoteTrack();
           if (tr != null) _toggleFavoriteTrack(tr.toQueuedTrack());
@@ -1037,10 +1732,6 @@ class ShirokiyTui {
             );
           } else if (ch == 'f' && tracks.isNotEmpty) {
             _toggleFavoriteTrack(tracks[_clampIdx(tracks.length)]);
-          } else if (ch == 'q' && tracks.isNotEmpty) {
-            final tr = tracks[_clampIdx(tracks.length)];
-            controller.enqueueEnd(tr);
-            _toast = 'В очередь: ${tr.title}';
           } else if (ch == 'N' && tracks.isNotEmpty) {
             final tr = tracks[_clampIdx(tracks.length)];
             controller.enqueueNext(tr);
@@ -1168,6 +1859,7 @@ class ShirokiyTui {
 
   void _switchTab(StudioTab next) {
     activeTab = next;
+    _queueFocused = false;
     if (stageView != StudioStageView.miniBar) {
       stageView = StudioStageView.split;
     }
@@ -1176,8 +1868,11 @@ class ShirokiyTui {
 
   void _openSettingsModal() {
     _showHelpModal = false;
+    _commandPalette.close();
+    _quickFinder.close();
     _showSettingsModal = !_showSettingsModal;
     _settingsCursor = 0;
+    _settingsScrollStart = 0;
     if (_showSettingsModal) {
       _cachedAudioDevices = controller.listAudioDevices();
     }
@@ -1236,7 +1931,7 @@ class ShirokiyTui {
   }
 
   void _handleSettingsKey(TuiKeyEvent ev, String ch) {
-    const itemCount = 20;
+    const itemCount = 24;
     if (ev.key == TuiKey.escape || ch == 'o' || ch == 'O' || ch == 'q') {
       _showSettingsModal = false;
       return;
@@ -1247,6 +1942,14 @@ class ShirokiyTui {
     }
     if (ev.key == TuiKey.down || ch == 'j') {
       _settingsCursor = (_settingsCursor + 1) % itemCount;
+      return;
+    }
+    if (ev.key == TuiKey.home) {
+      _settingsCursor = 0;
+      return;
+    }
+    if (ev.key == TuiKey.end) {
+      _settingsCursor = itemCount - 1;
       return;
     }
     final isBack = ev.key == TuiKey.left || ch == '-' || ch == 'h';
@@ -1278,10 +1981,9 @@ class ShirokiyTui {
         final dev = _cachedAudioDevices[nextIdx];
         controller.setAudioDevice(dev.name);
         _toast = 'ЦАП / Выход: ${dev.description}';
-      case 3: // Тема
-        final next = controller.designTheme == CliDesignTheme.liquidGlass
-            ? CliDesignTheme.synthwave
-            : CliDesignTheme.liquidGlass;
+      case 3: // Тема (5 тем включая Chameleon)
+        final themes = CliDesignTheme.values;
+        final next = themes[(controller.designTheme.index + dir + themes.length) % themes.length];
         controller.setTheme(next);
         _toast = 'Тема: ${next.label}';
       case 4: // Профиль БД
@@ -1305,7 +2007,7 @@ class ShirokiyTui {
         _zenBackdrop = bgs[(_zenBackdrop.index + dir + bgs.length) % bgs.length];
         controller.db.setSetting('cli_zen_backdrop', _zenBackdrop.name);
         _toast = 'Фон Zen Stage: ${_zenBackdrop.label}';
-      case 8: // Визуализатор
+      case 8: // Визуализатор (8 режимов)
         final vis = VisualizerMode.values;
         _visualizerMode = vis[(_visualizerMode.index + dir + vis.length) % vis.length];
         controller.db.setSetting('cli_visualizer_mode', _visualizerMode.name);
@@ -1352,20 +2054,41 @@ class ShirokiyTui {
         controller.repeatMode =
             reps[(controller.repeatMode.index + dir + reps.length) % reps.length];
         _toast = 'Повтор: ${controller.repeatMode.label}';
-      case 15: // Окно Discord
+      case 15: // Таймер сна
+        controller.cycleSleepTimer();
+        final rem = controller.sleepRemaining;
+        _toast = controller.sleepEndOfTrack
+            ? 'Таймер сна: в конце трека'
+            : (rem != null
+                ? 'Таймер сна: ${max(1, (rem.inSeconds / 60).ceil())} мин.'
+                : 'Таймер сна: Выкл');
+      case 16: // Экспорт Now Playing (OBS / Discord)
+        controller.setExportNowPlaying(!controller.exportNowPlaying);
+        _toast =
+            'Экспорт Now Playing: ${controller.exportNowPlaying ? "ВКЛ (OBS/Discord)" : "ВЫКЛ"}';
+      case 17: // Глобальные медиа-клавиши
+        controller.setGlobalMediaKeys(!controller.globalMediaKeys);
+        _toast =
+            'Глобальные медиа-клавиши: ${controller.globalMediaKeys ? "ВКЛ" : "ВЫКЛ"}';
+      case 18: // Окно Discord
         unawaited(_toggleDiscordWindow());
-      case 16: // Аудио-драйвер (WASAPI / OpenAL)
+      case 19: // Аудио-драйвер (WASAPI / OpenAL)
         final nextAo =
             controller.audioBackend == 'wasapi' ? 'openal' : 'wasapi';
         controller.setAudioBackend(nextAo);
         _toast = nextAo == 'openal'
             ? 'Аудио-драйвер: OpenAL (режим совместимости Discord)'
             : 'Аудио-драйвер: WASAPI (Стандарт)';
-      case 17: // Источник поиска
+      case 20: // Источник поиска
         _cycleSearchSource(dir);
-      case 18: // Яндекс / VK API токены
+      case 21: // Яндекс / VK API токены
         _toast = 'Укажите токен через палитру «:»: /ym-token <токен> или /vk-token <токен>';
-      case 19: // Сканировать ПК
+      case 22: // Удалить дубликаты в БД
+        final rm = controller.db.removeDuplicateTracks();
+        _toast = rm > 0
+            ? '✓ Удалено дубликатов: $rm'
+            : '✓ Дубликатов в библиотеке не найдено';
+      case 23: // Сканировать ПК
         _showSettingsModal = false;
         unawaited(_scanLocalDeviceInBackground());
     }
@@ -1373,8 +2096,30 @@ class ShirokiyTui {
 
   Future<void> _handleMouseEvent(TuiKeyEvent ev) async {
     if (ev.key == TuiKey.mouseWheelUp) {
+      if (_commandPalette.isOpen) {
+        await _handleKey(const TuiKeyEvent(TuiKey.up));
+        return;
+      }
+      if (_quickFinder.isOpen) {
+        await _handleKey(const TuiKeyEvent(TuiKey.up));
+        return;
+      }
       if (_showSettingsModal) {
-        _settingsCursor = (_settingsCursor - 1 + 20) % 20;
+        _settingsCursor = (_settingsCursor - 1 + 24) % 24;
+        return;
+      }
+      if (_queueFocused ||
+          (ev.mouseX != null &&
+              ev.mouseY != null &&
+              ev.mouseX! >= _rightPaneStartX &&
+              ev.mouseX! < _rightPaneEndX &&
+              ev.mouseY! >= _companionBodyTopY &&
+              ev.mouseY! <= _companionBodyBotY &&
+              companionPane == CompanionPane.queue)) {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor =
+              (_queueCursor - 1).clamp(0, controller.queue.length - 1);
+        }
         return;
       }
       final len = _currentListLength();
@@ -1382,8 +2127,30 @@ class ShirokiyTui {
       return;
     }
     if (ev.key == TuiKey.mouseWheelDown) {
+      if (_commandPalette.isOpen) {
+        await _handleKey(const TuiKeyEvent(TuiKey.down));
+        return;
+      }
+      if (_quickFinder.isOpen) {
+        await _handleKey(const TuiKeyEvent(TuiKey.down));
+        return;
+      }
       if (_showSettingsModal) {
-        _settingsCursor = (_settingsCursor + 1) % 20;
+        _settingsCursor = (_settingsCursor + 1) % 24;
+        return;
+      }
+      if (_queueFocused ||
+          (ev.mouseX != null &&
+              ev.mouseY != null &&
+              ev.mouseX! >= _rightPaneStartX &&
+              ev.mouseX! < _rightPaneEndX &&
+              ev.mouseY! >= _companionBodyTopY &&
+              ev.mouseY! <= _companionBodyBotY &&
+              companionPane == CompanionPane.queue)) {
+        if (controller.queue.isNotEmpty) {
+          _queueCursor =
+              (_queueCursor + 1).clamp(0, controller.queue.length - 1);
+        }
         return;
       }
       final len = _currentListLength();
@@ -1396,32 +2163,117 @@ class ShirokiyTui {
     final my = ev.mouseY ?? -1;
     if (mx < 0 || my < 0) return;
 
-    final isMini = _lastFrameH < 14 || stageView == StudioStageView.miniBar;
-    if (!isMini && my == 1) {
-      var xCol = 2;
-      for (final tab in StudioTab.values) {
-        final tabW = tab.shortLabel.length + 2;
-        if (mx >= xCol && mx < xCol + tabW) {
-          _switchTab(tab);
-          return;
-        }
-        xCol += tabW + 1;
-      }
+    if (_commandPalette.isOpen) {
+      _commandPalette.close();
+      return;
+    }
+    if (_quickFinder.isOpen) {
+      _quickFinder.close();
+      return;
     }
 
-    // Bottom seek bar row in standard layout
-    if (!isMini && my == _lastFrameH - 3 && !controller.isLiveStream && controller.durationMs > 0) {
-      final innerW = _lastFrameW - 2;
-      final barW = (innerW - 36).clamp(14, 78);
-      if (mx >= 2 && mx <= 2 + barW) {
-        final ratio = ((mx - 2) / max(1, barW)).clamp(0.0, 1.0);
+    // Bottom dock transport, seek bar, mute & volume bar (both standard & mini-bar)
+    if (my == _seekRowY) {
+      if (_prevBtnHitbox != null &&
+          mx >= _prevBtnHitbox!.x0 &&
+          mx < _prevBtnHitbox!.x1) {
+        await _safePrevious();
+        return;
+      }
+      if (_playBtnHitbox != null &&
+          mx >= _playBtnHitbox!.x0 &&
+          mx < _playBtnHitbox!.x1) {
+        controller.togglePlayPause();
+        _toast = controller.isPlaying ? '▶ Воспроизведение' : '⏸ Пауза';
+        return;
+      }
+      if (_nextBtnHitbox != null &&
+          mx >= _nextBtnHitbox!.x0 &&
+          mx < _nextBtnHitbox!.x1) {
+        await _safeNext();
+        return;
+      }
+      if (_muteBtnHitbox != null &&
+          mx >= _muteBtnHitbox!.x0 &&
+          mx < _muteBtnHitbox!.x1) {
+        controller.toggleMute();
+        _toast = controller.isMuted ? 'Звук выключен (MUTE)' : 'Звук включён';
+        return;
+      }
+      if (_volBarHitbox != null &&
+          mx >= _volBarHitbox!.x0 &&
+          mx < _volBarHitbox!.x1) {
+        final span = max(1, _volBarHitbox!.x1 - _volBarHitbox!.x0 - 1);
+        final v = ((mx - _volBarHitbox!.x0) / span).clamp(0.05, 1.0);
+        if (controller.isMuted) controller.toggleMute();
+        controller.setVolume(v);
+        _toast = 'Громкость ${(controller.volume * 100).round()}%';
+        return;
+      }
+      if (controller.isMuted &&
+          _volBarHitbox != null &&
+          mx >= _volBarHitbox!.x1 &&
+          mx < _volBarHitbox!.x1 + 7) {
+        controller.toggleMute();
+        _toast = 'Звук включён';
+        return;
+      }
+      if (_seekBarWidth > 0 &&
+          !controller.isLiveStream &&
+          controller.durationMs > 0 &&
+          mx >= _seekBarStartX &&
+          mx < _seekBarStartX + _seekBarWidth) {
+        final ratio =
+            ((mx - _seekBarStartX) / max(1, _seekBarWidth - 1)).clamp(0.0, 1.0);
         controller.seekMs((controller.durationMs * ratio).round());
         return;
       }
     }
 
-    if (_showSettingsModal && my >= 4 && my < 24) {
-      final clicked = (my - 4).clamp(0, 19);
+    final isMini = _lastFrameH < 14 || stageView == StudioStageView.miniBar;
+    if (!isMini) {
+      if (_stageBadgeHitbox != null &&
+          my == _stageBadgeHitbox!.y &&
+          mx >= _stageBadgeHitbox!.x0 &&
+          mx < _stageBadgeHitbox!.x1) {
+        stageView = stageView.next;
+        controller.db.setSetting('cli_stage_view', stageView.name);
+        _toast = 'Вид сцены: ${stageView.label}';
+        return;
+      }
+      if (_paletteBtnHitbox != null &&
+          my == _paletteBtnHitbox!.y &&
+          mx >= _paletteBtnHitbox!.x0 &&
+          mx < _paletteBtnHitbox!.x1) {
+        _openCommandPalette();
+        return;
+      }
+      if (_finderBtnHitbox != null &&
+          my == _finderBtnHitbox!.y &&
+          mx >= _finderBtnHitbox!.x0 &&
+          mx < _finderBtnHitbox!.x1) {
+        _openQuickFinder();
+        return;
+      }
+      if (_settingsBtnHitbox != null &&
+          my == _settingsBtnHitbox!.y &&
+          mx >= _settingsBtnHitbox!.x0 &&
+          mx < _settingsBtnHitbox!.x1) {
+        _openSettingsModal();
+        return;
+      }
+      if (my == 1) {
+        for (final hit in _tabHitboxes) {
+          if (mx >= hit.x0 && mx < hit.x1) {
+            _switchTab(hit.tab);
+            return;
+          }
+        }
+      }
+    }
+
+    if (_showSettingsModal && my >= 4 && my < _lastFrameH - 5) {
+      final clicked = (_settingsScrollStart + (my - 4)).clamp(0, 23);
       if (clicked == _settingsCursor) {
         _handleSettingsKey(const TuiKeyEvent(TuiKey.right), '');
       } else {
@@ -1434,9 +2286,68 @@ class ShirokiyTui {
         !_showHelpModal &&
         !_showSettingsModal &&
         stageView == StudioStageView.split) {
+      if (my == _stageHeaderY &&
+          mx >= _rightPaneStartX &&
+          mx < _rightPaneEndX) {
+        _visualizerMode = _visualizerMode.next;
+        controller.db.setSetting('cli_visualizer_mode', _visualizerMode.name);
+        _toast = 'Визуализатор: ${_visualizerMode.label}';
+        return;
+      }
+
+      if (my == _companionHeaderY &&
+          mx >= _rightPaneStartX &&
+          mx < _rightPaneEndX) {
+        for (final hit in _companionTabHitboxes) {
+          if (mx >= hit.x0 && mx < hit.x1) {
+            if (hit.pane == CompanionPane.queue) {
+              if (companionPane == CompanionPane.queue) {
+                _queueFocused = !_queueFocused;
+              } else {
+                companionPane = CompanionPane.queue;
+                _queueFocused = true;
+              }
+              if (_queueFocused && controller.queue.isNotEmpty) {
+                _queueCursor =
+                    (controller.currentIndex >= 0 ? controller.currentIndex : 0)
+                        .clamp(0, controller.queue.length - 1);
+              }
+            } else {
+              companionPane = hit.pane;
+              _queueFocused = false;
+            }
+            _toast = 'Панель: ${companionPane.label}';
+            return;
+          }
+        }
+        companionPane = companionPane.next;
+        _queueFocused = companionPane == CompanionPane.queue;
+        _toast = 'Панель: ${companionPane.label}';
+        return;
+      }
+
+      if (companionPane == CompanionPane.queue &&
+          mx >= _rightPaneStartX &&
+          mx < _rightPaneEndX &&
+          my >= _companionBodyTopY &&
+          my <= _companionBodyBotY &&
+          controller.queue.isNotEmpty) {
+        final clickedQ = _queueScrollStart + (my - _companionBodyTopY);
+        if (clickedQ >= 0 && clickedQ < controller.queue.length) {
+          if (_queueFocused && clickedQ == _queueCursor) {
+            unawaited(_safeJumpToQueue(clickedQ));
+          } else {
+            _queueFocused = true;
+            _queueCursor = clickedQ;
+          }
+        }
+        return;
+      }
+
       final maxLeft = max<int>(20, _lastFrameW - 30);
       final leftW = (_lastFrameW * 0.61).round().clamp(min<int>(44, maxLeft), maxLeft);
       if (mx >= 1 && mx <= leftW && my >= _viewportListTopY && my < _lastFrameH - 5) {
+        _queueFocused = false;
         final len = _currentListLength();
         if (len > 0) {
           final clickedIdx = _viewportStartIdx + (my - _viewportListTopY);
@@ -1646,15 +2557,17 @@ class ShirokiyTui {
   }
 
   Future<void> _runSearch(String query) async {
-    if (query.trim().isEmpty) return;
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return;
+    controller.db.addSearchHistory(trimmed);
     final gen = ++_searchGen;
     _isBusy = true;
     final srcMode = controller.searchSourceMode;
-    _toast = '⌕ Поиск «$query» (${_searchSourceLabel(srcMode)} • ${controller.qualityMode.label})...';
+    _toast = '⌕ Поиск «$trimmed» (${_searchSourceLabel(srcMode)} • ${controller.qualityMode.label})...';
     try {
       if (_searchScope == SearchScope.tracks) {
         final res = await controller.catalog.searchTracks(
-          query,
+          trimmed,
           noCensure: controller.qualityMode.isNoCensure,
           sourceMode: srcMode,
         );
@@ -1662,12 +2575,12 @@ class ShirokiyTui {
         _searchTracks = res;
         _toast = 'Найдено треков: ${_searchTracks.length}';
       } else if (_searchScope == SearchScope.artists) {
-        final res = await controller.catalog.searchArtists(query);
+        final res = await controller.catalog.searchArtists(trimmed);
         if (gen != _searchGen) return;
         _searchArtists = res;
         _toast = 'Найдено артистов: ${_searchArtists.length}';
       } else {
-        final res = await controller.catalog.searchUserPlaylists(query);
+        final res = await controller.catalog.searchUserPlaylists(trimmed);
         if (gen != _searchGen) return;
         _searchPlaylists = res;
         _openedRemotePlaylist = null;
@@ -1961,16 +2874,17 @@ class ShirokiyTui {
         name: '${alb.artistName} — ${alb.title}',
         artworkPath: alb.coverUrl,
       );
-      for (var i = 0; i < tracks.length; i++) {
-        entry.status = '${i + 1}/${tracks.length}: ${tracks[i].title}';
-        await controller.downloadService.downloadTrack(
-          tracks[i],
-          qualityMode: controller.qualityMode,
-          targetPlaylistId: pl.id,
-        );
-      }
-      entry.status = '✔ Готово (${tracks.length} т.)';
-      _toast = 'Альбом «${alb.title}» скачан в плейлист!';
+      final saved = await controller.downloadService.downloadTracksParallel(
+        tracks,
+        qualityMode: controller.qualityMode,
+        targetPlaylistId: pl.id,
+        concurrency: 3,
+        onProgress: (done, total, title) {
+          entry.status = '$done/$total: $title';
+        },
+      );
+      entry.status = '✔ Готово (${saved.length}/${tracks.length} т.)';
+      _toast = 'Альбом «${alb.title}» скачан (${saved.length} т.) в плейлист!';
     } catch (e) {
       entry.status = '✖ Ошибка';
       _toast = 'Ошибка скачивания альбома: $e';
@@ -2101,8 +3015,15 @@ class ShirokiyTui {
     return '${t.id}|${t.title}|${controller.liveIcyTitle ?? ''}';
   }
 
-  String renderFrameWithGraphics(int totalW, int totalH) {
-    final textFrame = renderFrameString(totalW, totalH);
+  String renderFrameWithGraphics(int totalW, int totalH) =>
+      _renderFrameWithGraphicsInternal(totalW, totalH, advanceTick: true);
+
+  String _renderFrameWithGraphicsInternal(
+    int totalW,
+    int totalH, {
+    required bool advanceTick,
+  }) {
+    final textFrame = renderFrameString(totalW, totalH, advanceTick: advanceTick);
     final clearKitty = _coverStyle == CoverRenderStyle.hdKitty &&
             _pendingGraphicsOverlays.isNotEmpty
         ? TerminalCoverRenderer.clearKittyGraphics
@@ -2110,9 +3031,37 @@ class ShirokiyTui {
     return '\x1B[?2026h$clearKitty$textFrame${_pendingGraphicsOverlays.join()}\x1B[?2026l';
   }
 
-  String renderFrameString(int totalW, int totalH) {
-    _frameTick++;
+  void _resetFrameHitboxes() {
+    _tabHitboxes.clear();
+    _stageBadgeHitbox = null;
+    _paletteBtnHitbox = null;
+    _finderBtnHitbox = null;
+    _settingsBtnHitbox = null;
+    _rightPaneStartX = -1;
+    _rightPaneEndX = -1;
+    _stageHeaderY = -1;
+    _companionHeaderY = -1;
+    _companionBodyTopY = -1;
+    _companionBodyBotY = -1;
+    _companionTabHitboxes.clear();
+    _seekRowY = -1;
+    _seekBarStartX = -1;
+    _seekBarWidth = 0;
+    _prevBtnHitbox = null;
+    _playBtnHitbox = null;
+    _nextBtnHitbox = null;
+    _muteBtnHitbox = null;
+    _volBarHitbox = null;
+  }
+
+  String renderFrameString(int totalW, int totalH, {bool advanceTick = true}) {
+    if (advanceTick) {
+      _frameTick++;
+    }
     _pendingGraphicsOverlays.clear();
+    _resetFrameHitboxes();
+    _activePalette = _resolveActivePalette();
+
     final isCompact = totalH < 14 || stageView == StudioStageView.miniBar;
     final w = totalW.clamp(isCompact ? 40 : 76, 400);
     final h = totalH.clamp(3, 160);
@@ -2120,70 +3069,89 @@ class ShirokiyTui {
     _lastFrameH = h;
 
     final crimson = controller.qualityMode.isNoCensure;
-    String bdr(String s) => crimson ? pal.crimson(s) : pal.border(s);
+    String bdr(String s) => crimson ? _activePalette.crimson(s) : _activePalette.border(s);
 
-    final lines = <String>[];
+    var lines = <String>[];
 
     if (isCompact) {
       lines.addAll(_renderMiniBar(w, h, bdr));
-      return '\x1B[H\x1B[?25l${lines.join('\r\n')}';
+    } else {
+      // Top bar (2 rows)
+      lines.add(_renderTopHeader(w, bdr));
+      lines.add(_renderTabsRow(w, bdr));
+
+      // Middle body height = h - 7 (2 top + 1 mid-sep + 4 bottom dock = 7)
+      final bodyH = (h - 7).clamp(7, 150);
+      if (stageView == StudioStageView.zenStage) {
+        final rows = _renderZenStage(w - 2, bodyH);
+        for (var i = 0; i < bodyH; i++) {
+          final line = CliConsole.fitVisible(i < rows.length ? rows[i] : '', w - 2);
+          lines.add('${bdr('│')}$line${bdr('│')}');
+        }
+        lines.add('${bdr('├')}${bdr('─' * (w - 2))}${bdr('┤')}');
+      } else if (stageView == StudioStageView.cinemaLyrics) {
+        final rows = _renderCinemaLyrics(w - 2, bodyH, bdr);
+        for (var i = 0; i < bodyH; i++) {
+          final line = CliConsole.fitVisible(i < rows.length ? rows[i] : '', w - 2);
+          lines.add('${bdr('│')}$line${bdr('│')}');
+        }
+        lines.add('${bdr('├')}${bdr('─' * (w - 2))}${bdr('┤')}');
+      } else {
+        final maxLeft = max<int>(20, w - 30);
+        final leftW = (w * 0.61).round().clamp(min<int>(44, maxLeft), maxLeft);
+        final rightW = max<int>(10, w - leftW - 3); // left │ right with outer │ │ = 3 chars
+
+        final leftRows = _renderLeftPane(leftW, bodyH);
+        final rightRows = _renderRightPane(rightW, bodyH, startCol: leftW + 3);
+
+        for (var i = 0; i < bodyH; i++) {
+          final l = CliConsole.fitVisible(leftRows[i], leftW);
+          final r = CliConsole.fitVisible(rightRows[i], rightW);
+          lines.add('${bdr('│')}$l${bdr('│')}$r${bdr('│')}');
+        }
+
+        lines.add(
+          '${bdr('├')}${bdr('─' * leftW)}${bdr('┴')}${bdr('─' * rightW)}${bdr('┤')}',
+        );
+      }
+
+      // Bottom Transport Dock (4 rows, no trailing newline so row h never scrolls)
+      lines.addAll(_renderBottomDock(w - 2, bdr, dockStartY: h - 4));
     }
 
-    // Top bar (2 rows)
-    lines.add(_renderTopHeader(w, bdr));
-    lines.add(_renderTabsRow(w, bdr));
-
-    // Middle body height = h - 7 (2 top + 1 mid-sep + 4 bottom dock = 7)
-    final bodyH = (h - 7).clamp(7, 150);
-    if (stageView == StudioStageView.zenStage) {
-      final rows = _renderZenStage(w - 2, bodyH);
-      for (var i = 0; i < bodyH; i++) {
-        final line = CliConsole.fitVisible(i < rows.length ? rows[i] : '', w - 2);
-        lines.add('${bdr('│')}$line${bdr('│')}');
-      }
-      lines.add('${bdr('├')}${bdr('─' * (w - 2))}${bdr('┤')}');
-    } else if (stageView == StudioStageView.cinemaLyrics) {
-      final rows = _renderCinemaLyrics(w - 2, bodyH, bdr);
-      for (var i = 0; i < bodyH; i++) {
-        final line = CliConsole.fitVisible(i < rows.length ? rows[i] : '', w - 2);
-        lines.add('${bdr('│')}$line${bdr('│')}');
-      }
-      lines.add('${bdr('├')}${bdr('─' * (w - 2))}${bdr('┤')}');
-    } else {
-      final maxLeft = max<int>(20, w - 30);
-      final leftW = (w * 0.61).round().clamp(min<int>(44, maxLeft), maxLeft);
-      final rightW = max<int>(10, w - leftW - 3); // left │ right with outer │ │ = 3 chars
-
-      final leftRows = _renderLeftPane(leftW, bodyH);
-      final rightRows = _renderRightPane(rightW, bodyH, startCol: leftW + 3);
-
-      for (var i = 0; i < bodyH; i++) {
-        final l = CliConsole.fitVisible(leftRows[i], leftW);
-        final r = CliConsole.fitVisible(rightRows[i], rightW);
-        lines.add('${bdr('│')}$l${bdr('│')}$r${bdr('│')}');
-      }
-
-      lines.add(
-        '${bdr('├')}${bdr('─' * leftW)}${bdr('┴')}${bdr('─' * rightW)}${bdr('┤')}',
+    if (_commandPalette.isOpen) {
+      lines = _commandPalette.renderOverlay(
+        bgLines: lines,
+        totalW: w,
+        totalH: h,
+        pal: _activePalette,
+        theme: controller.designTheme,
+      );
+    } else if (_quickFinder.isOpen) {
+      lines = _quickFinder.renderOverlay(
+        bgLines: lines,
+        totalW: w,
+        totalH: h,
+        pal: _activePalette,
+        theme: controller.designTheme,
       );
     }
 
-    // Bottom Transport Dock (4 rows, no trailing newline so row h never scrolls)
-    lines.addAll(_renderBottomDock(w - 2, bdr));
     return '\x1B[H\x1B[?25l${lines.join('\r\n')}';
   }
 
   List<String> _renderMiniBar(int w, int h, String Function(String) bdr) {
     final innerW = w - 2;
     final t = controller.currentTrack;
-    final icon = controller.isPlaying ? pal.ok('▶') : pal.warn('⏸');
+    final icon = (controller.isResolving || controller.isBuffering)
+        ? pal.warn(CliConsole.spinnerFrame(_frameTick))
+        : (controller.isPlaying ? pal.ok('▶') : pal.warn('⏸'));
     final qBadge = CliConsole.qualityBadge(controller.qualityMode, pal);
     final trackTxt = t == null
         ? pal.muted('Ожидание трека...')
         : controller.isLiveStream
             ? '${pal.ok('● LIVE')} ${pal.bright('${t.title}${controller.liveIcyTitle != null ? ' ▸ ${controller.liveIcyTitle}' : ''}', bold: true)}'
             : pal.bright('${t.artist} — ${t.title}', bold: true);
-    final volPct = (controller.volume * 100).round();
 
     if (h <= 3) {
       final topTxt = ' ${pal.primary('◈ MINI', bold: true)} $qBadge $icon $trackTxt';
@@ -2194,12 +3162,30 @@ class ShirokiyTui {
         innerWidth: 10,
         rows: 1,
       );
-      final barW = max(6, innerW - 28);
-      final progress = controller.isLiveStream
-          ? pal.ok('LIVE')
-          : CliConsole.progressBar(controller.positionMs, controller.durationMs, pal, width: barW);
-      final midTxt = ' ${midVis.first} $progress ${pal.muted('$volPct%')}';
-      final botTxt = ' ${pal.dim('s Сцена • Space Пауза • o Настр. • Q Выход')}';
+      final volBars = innerW >= 54 ? 6 : 4;
+      final volAnsi = CliConsole.volumeMeter(
+        controller.volume,
+        pal,
+        muted: controller.isMuted,
+        bars: volBars,
+      );
+      final volVisLen = CliConsole.visibleLength(volAnsi);
+      final barW = max(6, innerW - 14 - volVisLen);
+      final progress = CliConsole.gradientProgressBar(
+        controller.positionMs,
+        controller.durationMs,
+        pal,
+        width: barW,
+        bufferedMs: controller.bufferedMs,
+        live: controller.isLiveStream,
+        frameTick: _frameTick,
+      );
+      _seekRowY = 1;
+      _seekBarStartX = 13;
+      _seekBarWidth = barW;
+      _muteBtnHitbox = (x0: 14 + barW, x1: 14 + barW + volVisLen);
+      final midTxt = ' ${midVis.first} $progress $volAnsi';
+      final botTxt = ' ${pal.dim('Ctrl+K Палитра • s Сцена • Space Пауза • o Настр. • Q Выход')}';
       return [
         '${bdr('╭')}${CliConsole.fitVisible(topTxt, innerW)}${bdr('╮')}',
         '${bdr('│')}${CliConsole.fitVisible(midTxt, innerW)}${bdr('│')}',
@@ -2221,15 +3207,44 @@ class ShirokiyTui {
           )
         : const <String>[];
 
-    final seekBarW = (innerW - 26).clamp(8, 60);
-    final seekPart = controller.isLiveStream
-        ? pal.ok('● ПРЯМОЙ ЭФИР')
-        : CliConsole.progressBar(controller.positionMs, controller.durationMs, pal, width: seekBarW);
-    final timePart = controller.isLiveStream
-        ? ''
+    final playLbl = controller.isPlaying ? '[⏸]' : '[▶]';
+    final playAnsi = controller.isPlaying ? pal.ok(playLbl) : pal.warn(playLbl);
+    final timeAnsi = controller.isLiveStream
+        ? ' ${pal.ok('LIVE')}'
         : ' ${pal.bright(formatDurationMs(controller.positionMs))}/${pal.muted(formatDurationMs(controller.durationMs))}';
-    final seekLine = ' $seekPart$timePart  ${pal.muted('$volPct%')}';
-    final botTxt = ' ${pal.dim('s Сцена • Space Пауза • n/b Трек • v Визуал • o Настройки • Q Выход')}';
+    final volBars = innerW >= 68 ? 8 : 5;
+    final volIconAnsi =
+        controller.isMuted ? pal.crimson('♪', bold: true) : pal.accent('♪');
+    final volMeter = CliConsole.volumeMeter(
+      controller.volume,
+      pal,
+      muted: controller.isMuted,
+      bars: volBars,
+    );
+    final volVisLen = CliConsole.visibleLength(volMeter);
+    final timeVisLen = CliConsole.visibleLength(timeAnsi);
+    final seekBarW = (innerW - 8 - timeVisLen - 2 - volVisLen).clamp(8, 60);
+    final seekPart = CliConsole.gradientProgressBar(
+      controller.positionMs,
+      controller.durationMs,
+      pal,
+      width: seekBarW,
+      bufferedMs: controller.bufferedMs,
+      live: controller.isLiveStream,
+      frameTick: _frameTick,
+    );
+
+    _seekRowY = 2 + specRows;
+    _playBtnHitbox = (x0: 2, x1: 5);
+    _seekBarStartX = 6;
+    _seekBarWidth = seekBarW;
+    final volIconStart = 6 + seekBarW + timeVisLen + 2;
+    _muteBtnHitbox = (x0: volIconStart, x1: volIconStart + 2);
+    final volStart = volIconStart + 2;
+    _volBarHitbox = (x0: volStart, x1: volStart + volBars);
+
+    final seekLine = ' $playAnsi $seekPart$timeAnsi  $volIconAnsi $volMeter';
+    final botTxt = ' ${pal.dim('Ctrl+K Палитра • s Сцена • Space Пауза • n/b Трек • v Визуал • o Настр. • Q Выход')}';
 
     final out = <String>[
       '${bdr('╭')}${CliConsole.fitVisible(topTxt, innerW)}${bdr('╮')}',
@@ -2245,25 +3260,52 @@ class ShirokiyTui {
   }
 
   String _renderTopHeader(int w, String Function(String) bdr) {
-    final brand = pal.primary(' ◈ SHIROKIY STUDIO ', bold: true);
+    final innerW = w - 2;
+    final brand = pal.primary(' ◈ SHIROKIY STUDIO 4.0 ', bold: true);
     final qBadge = CliConsole.qualityBadge(controller.qualityMode, pal);
     final prof = pal.secondary('[${controller.profile.label}]');
-    final stageBadge = pal.accent('[${stageView.label}]');
+    final stagePlain = '[${stageView.label}]';
+    final stageBadge = pal.accent(stagePlain);
     final wasapi = controller.wasapiExclusive ? pal.ok('[EX]') : '';
     final dc = _discordWindow.isOpen ? pal.ok('[DC]') : '';
     final thm = pal.muted(controller.designTheme.label);
-    final busy = _isBusy ? pal.warn(' ⟳') : '';
-    final content = CliConsole.fitVisible(
-      '$brand $qBadge $prof $stageBadge $wasapi$dc ${pal.dim('•')} $thm$busy',
-      w - 2,
-    );
+    final busy = (_isBusy || controller.isResolving || controller.isBuffering)
+        ? pal.warn(' ${CliConsole.spinnerFrame(_frameTick)}')
+        : '';
+
+    final prefix = '$brand $qBadge $prof ';
+    final stageX0 = 1 + CliConsole.visibleLength(prefix);
+    _stageBadgeHitbox = (y: 0, x0: stageX0, x1: stageX0 + stagePlain.length);
+
+    final leftPart = '$prefix$stageBadge $wasapi$dc ${pal.dim('•')} $thm$busy';
+    final leftVis = CliConsole.visibleLength(leftPart);
+
+    const kPill = '[⌘ Ctrl+K]';
+    const fPill = '[⌕ Ctrl+F]';
+    const oPill = '[⚙]';
+    final pillsPlainLen = kPill.length + 1 + fPill.length + 1 + oPill.length + 1;
+    var full = leftPart;
+    if (leftVis + pillsPlainLen + 2 <= innerW) {
+      final gap = innerW - leftVis - pillsPlainLen;
+      final pillsStart = 1 + leftVis + gap;
+      _paletteBtnHitbox = (y: 0, x0: pillsStart, x1: pillsStart + kPill.length);
+      final fStart = pillsStart + kPill.length + 1;
+      _finderBtnHitbox = (y: 0, x0: fStart, x1: fStart + fPill.length);
+      final oStart = fStart + fPill.length + 1;
+      _settingsBtnHitbox = (y: 0, x0: oStart, x1: oStart + oPill.length);
+      full = '$leftPart${' ' * gap}${pal.primary(kPill)} ${pal.accent(fPill)} ${pal.secondary(oPill)} ';
+    }
+
+    final content = CliConsole.fitVisible(full, innerW);
     return '${bdr('╭')}$content${bdr('╮')}';
   }
 
   String _renderTabsRow(int w, String Function(String) bdr) {
     final sb = StringBuffer(' ');
+    var xCol = 2;
     for (final tab in StudioTab.values) {
       final label = ' ${tab.shortLabel} ';
+      _tabHitboxes.add((x0: xCol, x1: xCol + label.length, tab: tab));
       if (tab == activeTab) {
         sb.write(
           CliConsole.bgRgb(
@@ -2281,6 +3323,7 @@ class ShirokiyTui {
         sb.write(pal.muted(label));
       }
       sb.write(' ');
+      xCol += label.length + 1;
     }
     return '${bdr('├')}${CliConsole.fitVisible(sb.toString(), w - 2)}${bdr('┤')}';
   }
@@ -2332,15 +3375,13 @@ class ShirokiyTui {
       overlayRow: 4,
       overlayCol: coverCol,
     );
-    if (stageRes.graphicsOverlay != null &&
-        !_showHelpModal &&
-        !_showSettingsModal) {
+    if (stageRes.graphicsOverlay != null && !_isAnyModalOpen) {
       _pendingGraphicsOverlays.add(stageRes.graphicsOverlay!);
     }
 
     final out = <String>[
       _centerText(
-        '${pal.primary('◈ ZEN STAGE', bold: true)}  ${pal.muted('${_coverStyle.label} • ${_coverFx.label} • ${_zenBackdrop.label}')}  ${pal.dim('(s вид • G графика • e эффект • H фон • Esc Split)')}',
+        '${pal.primary('◈ ZEN STAGE', bold: true)}  ${pal.muted('${_coverStyle.label} • ${_coverFx.label} • ${_zenBackdrop.label}')}  ${pal.dim('(s вид • G графика • e эффект • H фон • [/] текст • Esc Split)')}',
         innerW,
       ),
     ];
@@ -2407,7 +3448,7 @@ class ShirokiyTui {
       return [pal.dim('Текст (LRCLIB) не найден для этого трека')];
     }
     if (res.hasSynced) {
-      final pos = controller.positionMs;
+      final pos = max(0, controller.positionMs + controller.lyricsOffsetMs);
       var active = 0;
       for (var i = 0; i < res.syncedLines.length; i++) {
         if (res.syncedLines[i].timestampMs <= pos) active = i;
@@ -2477,9 +3518,7 @@ class ShirokiyTui {
       overlayRow: 4,
       overlayCol: 2 + coverLeftPad,
     );
-    if (stageRes.graphicsOverlay != null &&
-        !_showHelpModal &&
-        !_showSettingsModal) {
+    if (stageRes.graphicsOverlay != null && !_isAnyModalOpen) {
       _pendingGraphicsOverlays.add(stageRes.graphicsOverlay!);
     }
 
@@ -2541,6 +3580,7 @@ class ShirokiyTui {
           },
         _InputPromptKind.command => ' КОМАНДА /: ',
         _InputPromptKind.newPlaylist => ' НОВЫЙ ПЛЕЙЛИСТ: ',
+        _InputPromptKind.saveQueuePlaylist => ' СОХРАНИТЬ ОЧЕРЕДЬ КАК: ',
         _InputPromptKind.none => '',
       };
       header.add(
@@ -2579,6 +3619,12 @@ class ShirokiyTui {
             .firstOrNull ??
         controller.eqPresetId;
 
+    final sleepStr = controller.sleepEndOfTrack
+        ? 'Конец трека'
+        : (controller.sleepRemaining != null
+            ? '${max(1, (controller.sleepRemaining!.inSeconds / 60).ceil())} мин.'
+            : 'ВЫКЛ');
+
     final rows = <(String key, String val)>[
       ('Качество потока', controller.qualityMode.label),
       (
@@ -2604,6 +3650,15 @@ class ShirokiyTui {
       ),
       ('Перемешивание (z)', controller.shuffle ? 'ВКЛ' : 'ВЫКЛ'),
       ('Повтор (r)', controller.repeatMode.label),
+      ('Таймер сна', sleepStr),
+      (
+        'Экспорт Now Playing',
+        controller.exportNowPlaying ? 'ВКЛ (OBS / Discord)' : 'ВЫКЛ'
+      ),
+      (
+        'Медиа-клавиши (Win)',
+        controller.globalMediaKeys ? 'ВКЛ (Глобально)' : 'ВЫКЛ'
+      ),
       (
         'Терминал Discord (w)',
         _discordWindow.isOpen ? 'ОТКРЫТО (Звук OK)' : 'ЗАКРЫТО'
@@ -2619,15 +3674,27 @@ class ShirokiyTui {
         'Яндекс / VK API',
         'YM:${controller.catalog.yandexVk.hasYandexToken ? "OK" : "Гибрид"} • VK:${controller.catalog.yandexVk.hasVkToken ? "OK" : "Гибрид"}'
       ),
+      ('Дубликаты в БД', 'Enter — удалить дубликаты'),
       ('Локальные треки (L)', 'Enter — сканировать ПК'),
     ];
 
     final lines = <String>[
-      ' ${pal.primary('НАСТРОЙКИ SHIROKIY STUDIO 3.0', bold: true)} ${pal.dim('(↑/↓ • ←/→/Enter • Esc/o закрыть)')}',
+      ' ${pal.primary('НАСТРОЙКИ SHIROKIY STUDIO 4.0', bold: true)} ${pal.dim('(↑/↓ • ←/→/Enter • Esc/o закрыть)')}',
       pal.dim('─' * w),
     ];
 
-    for (var i = 0; i < rows.length; i++) {
+    final visibleCap = max(4, h - 2);
+    if (_settingsCursor < _settingsScrollStart) {
+      _settingsScrollStart = _settingsCursor;
+    } else if (_settingsCursor >= _settingsScrollStart + visibleCap) {
+      _settingsScrollStart = _settingsCursor - visibleCap + 1;
+    }
+    _settingsScrollStart =
+        _settingsScrollStart.clamp(0, max(0, rows.length - visibleCap));
+
+    for (var i = _settingsScrollStart;
+        i < rows.length && lines.length < h;
+        i++) {
       final sel = i == _settingsCursor;
       final item = rows[i];
       final raw = '${item.$1.padRight(22)}  < ${item.$2} >';
@@ -3116,9 +4183,7 @@ class ShirokiyTui {
         overlayRow: 4,
         overlayCol: startCol + 1,
       );
-      if (stageRes.graphicsOverlay != null &&
-          !_showHelpModal &&
-          !_showSettingsModal) {
+      if (stageRes.graphicsOverlay != null && !_isAnyModalOpen) {
         _pendingGraphicsOverlays.add(stageRes.graphicsOverlay!);
       }
       final visLines = _visualizer.renderLines(
@@ -3156,9 +4221,7 @@ class ShirokiyTui {
         overlayRow: 4,
         overlayCol: startCol + 1 + padLeft,
       );
-      if (stageRes.graphicsOverlay != null &&
-          !_showHelpModal &&
-          !_showSettingsModal) {
+      if (stageRes.graphicsOverlay != null && !_isAnyModalOpen) {
         _pendingGraphicsOverlays.add(stageRes.graphicsOverlay!);
       }
       for (final c in stageRes.lines) {
@@ -3166,8 +4229,58 @@ class ShirokiyTui {
       }
     }
 
-    final compHeader =
-        ' ${pal.secondary('◈ ${companionPane.label}', bold: true)} ${pal.dim('(Tab)')}';
+    final rightStartX = startCol - 1;
+    _rightPaneStartX = rightStartX;
+    _rightPaneEndX = rightStartX + w;
+    _stageHeaderY = 2;
+    _companionHeaderY = 4 + stageBodyLines.length;
+    _companionBodyTopY = _companionHeaderY + 1;
+    _companionBodyBotY = 2 + h - 1;
+
+    final lyricsLbl = companionPane == CompanionPane.lyrics
+        ? 'Текст (LRCLIB)'
+        : 'Текст';
+    final queueLbl = 'Очередь(${controller.queue.length})';
+    final dlLbl = _downloadsLog.isNotEmpty
+        ? 'Загрузки(${_downloadsLog.length})'
+        : 'Загрузки';
+
+    final compBuf = StringBuffer(' ');
+    var cx = rightStartX + 1;
+    final compPrefix = _queueFocused ? pal.primary('◈ ', bold: true) : pal.secondary('◈ ');
+    compBuf.write(compPrefix);
+    cx += 2;
+
+    void addCompTab(CompanionPane p, String text) {
+      final active = companionPane == p;
+      final chip = active ? '[$text]' : text;
+      _companionTabHitboxes.add((x0: cx, x1: cx + chip.length, pane: p));
+      if (active) {
+        compBuf.write(
+          p == CompanionPane.queue && _queueFocused
+              ? pal.primary(chip, bold: true)
+              : pal.secondary(chip, bold: true),
+        );
+      } else {
+        compBuf.write(pal.muted(chip));
+      }
+      compBuf.write(' ');
+      cx += chip.length + 1;
+    }
+
+    addCompTab(CompanionPane.lyrics, lyricsLbl);
+    addCompTab(CompanionPane.queue, queueLbl);
+    addCompTab(CompanionPane.downloads, dlLbl);
+    if (_queueFocused) {
+      compBuf.write(pal.ok('[ФОКУС]'));
+    } else if (companionPane == CompanionPane.lyrics &&
+        controller.lyricsOffsetMs != 0) {
+      compBuf.write(pal.accent('[${_fmtOffsetMs(controller.lyricsOffsetMs)}]'));
+    } else {
+      compBuf.write(pal.dim('(Tab/q)'));
+    }
+
+    final compHeader = compBuf.toString();
     final compBody = _renderCompanionBody(innerW, compH);
 
     final all = <String>[
@@ -3214,18 +4327,46 @@ class ShirokiyTui {
 
   List<String> _renderCompanionBody(int w, int h) {
     if (companionPane == CompanionPane.queue) {
-      if (controller.queue.isEmpty) return [pal.muted('Очередь пуста')];
-      final start = (controller.currentIndex - 2)
-          .clamp(0, max(0, controller.queue.length - h))
+      if (controller.queue.isEmpty) {
+        _queueScrollStart = 0;
+        return [
+          pal.muted('Очередь пуста (a/N на треке чтобы добавить)'),
+        ];
+      }
+      final showHint = _queueFocused && h >= 4;
+      final listH = showHint ? h - 1 : h;
+      final anchorIdx = _queueFocused
+          ? _queueCursor.clamp(0, controller.queue.length - 1)
+          : max(0, controller.currentIndex);
+      final start = (anchorIdx - max(1, listH ~/ 3))
+          .clamp(0, max(0, controller.queue.length - listH))
           .toInt();
+      _queueScrollStart = start;
       final out = <String>[];
-      for (var i = start; i < controller.queue.length && out.length < h; i++) {
+      for (var i = start;
+          i < controller.queue.length && out.length < listH;
+          i++) {
         final t = controller.queue[i];
         final cur = i == controller.currentIndex;
+        final sel = _queueFocused && i == _queueCursor;
+        final mark = cur ? '▶ ' : '  ';
+        final rowText = CliConsole.truncate('$mark${i + 1}. ${t.artist} — ${t.title}', max(6, w - 1));
+        if (sel) {
+          out.add(_highlightRow(rowText, w, true));
+        } else if (cur) {
+          out.add(pal.accent(rowText, bold: true));
+        } else {
+          out.add(pal.muted(rowText));
+        }
+      }
+      if (showHint) {
         out.add(
-          cur
-              ? pal.accent('▶ ${i + 1}. ${t.title}', bold: true)
-              : pal.muted('  ${i + 1}. ${t.title}'),
+          pal.dim(
+            CliConsole.truncate(
+              '↑/↓ • Enter игр • J/K двиг • Del уд • C очист • S сохр • q выкл',
+              w,
+            ),
+          ),
         );
       }
       return out;
@@ -3261,7 +4402,7 @@ class ShirokiyTui {
       return [pal.dim('Текст не найден в LRCLIB')];
     }
     if (res.hasSynced) {
-      final pos = controller.positionMs;
+      final pos = max(0, controller.positionMs + controller.lyricsOffsetMs);
       var active = 0;
       for (var i = 0; i < res.syncedLines.length; i++) {
         if (res.syncedLines[i].timestampMs <= pos) active = i;
@@ -3294,58 +4435,146 @@ class ShirokiyTui {
     return res.plainLyrics!.split('\n').take(h).toList();
   }
 
-  List<String> _renderBottomDock(int innerW, String Function(String) bdr) {
+  List<String> _renderBottomDock(
+    int innerW,
+    String Function(String) bdr, {
+    required int dockStartY,
+  }) {
     final t = controller.currentTrack;
-    final icon = controller.isPlaying ? pal.ok('▶') : pal.warn('⏸');
+    final icon = (controller.isResolving || controller.isBuffering)
+        ? pal.warn(CliConsole.spinnerFrame(_frameTick))
+        : (controller.isPlaying ? pal.ok('▶') : pal.warn('⏸'));
+
+    AudioSpecsSnapshot? liveSpecs;
+    try {
+      liveSpecs = controller.readLiveSpecs();
+    } catch (_) {}
+    final liveKbps =
+        controller.liveBitrateKbps ?? liveSpecs?.bitrateKbps?.toDouble();
+    final codec = liveSpecs?.codec?.trim();
+
+    final rightBadges = <String>[];
+    if (controller.queue.isNotEmpty && controller.currentIndex >= 0) {
+      final qBadge = '[${controller.currentIndex + 1}/${controller.queue.length}]';
+      rightBadges.add(pal.secondary(qBadge));
+    }
+    if (controller.isNextTrackPreloaded) {
+      rightBadges.add(pal.accent('⚡'));
+    }
+    if (controller.lyricsOffsetMs != 0) {
+      rightBadges.add(pal.primary('[♪ ${_fmtOffsetMs(controller.lyricsOffsetMs)}]'));
+    }
+    if (controller.sleepRemaining != null) {
+      final rem = controller.sleepRemaining!;
+      final mins = rem.inMinutes.toString().padLeft(2, '0');
+      final secs = (rem.inSeconds % 60).toString().padLeft(2, '0');
+      rightBadges.add(pal.warn('[☾ $mins:$secs]'));
+    } else if (controller.sleepEndOfTrack) {
+      rightBadges.add(pal.warn('[☾ КОНЕЦ]'));
+    }
+    final badgesStr = rightBadges.isNotEmpty ? ' ${rightBadges.join(' ')}' : '';
+    final badgesVisLen = CliConsole.visibleLength(badgesStr);
+
     String titleLine;
     if (t == null) {
       titleLine =
-          ' ${pal.muted('♪ Ожидание воспроизведения — выберите трек или 8 Радио + Enter')}';
+          ' ${pal.muted('♪ Ожидание воспроизведения — Ctrl+F Поиск трека или 8 Радио')}$badgesStr';
     } else if (controller.isLiveStream) {
       final icy = controller.liveIcyTitle;
       final trackBit = icy != null && icy.isNotEmpty ? ' ▸ $icy' : '';
+      final baseStream = controller.currentStreamLabel ?? 'LIVE';
+      final telemetry = (liveKbps != null && liveKbps > 0)
+          ? '$baseStream (${liveKbps.round()}k)'
+          : baseStream;
+      final maxTitleW = max(12, innerW - telemetry.length - badgesVisLen - 14);
+      final titleText = CliConsole.truncate('${t.title}$trackBit', maxTitleW);
       titleLine =
-          ' $icon ${pal.ok('● LIVE')} ${pal.bright('${t.title}$trackBit', bold: true)} ${pal.dim('•')} ${pal.accent(controller.currentStreamLabel ?? 'LIVE')}';
+          ' $icon ${pal.ok('● LIVE')} ${pal.bright(titleText, bold: true)} ${pal.dim('•')} ${pal.accent(telemetry)}$badgesStr';
     } else {
+      var telemetry = controller.currentStreamLabel ??
+          (t.isCdLdac ? 'CD (LDAC)' : '${t.bitrateKbps ?? 320} kbps');
+      if (codec != null &&
+          codec.isNotEmpty &&
+          !telemetry.toUpperCase().contains(codec.toUpperCase())) {
+        telemetry = '${codec.toUpperCase()} • $telemetry';
+      }
+      if (liveKbps != null &&
+          liveKbps > 0 &&
+          !telemetry.contains('${liveKbps.round()}')) {
+        telemetry = '$telemetry (${liveKbps.round()} kbps)';
+      }
+      final maxTitleW = max(12, innerW - telemetry.length - badgesVisLen - 8);
+      final titleText =
+          CliConsole.truncate('${t.artist} — ${t.title}', maxTitleW);
       titleLine =
-          ' $icon ${pal.bright('${t.artist} — ${t.title}', bold: true)} ${pal.dim('•')} ${pal.accent(controller.currentStreamLabel ?? (t.isCdLdac ? 'CD (LDAC)' : '320 kbps'))}';
+          ' $icon ${pal.bright(titleText, bold: true)} ${pal.dim('•')} ${pal.accent(telemetry)}$badgesStr';
     }
 
-    final volPct = (controller.volume * 100).round();
+    // Transport buttons + Optical Gradient Seek Bar + Volume Meter + Speed + Badges
+    final playBtnTxt = controller.isPlaying ? '[⏸]' : '[▶]';
+    final playBtnAnsi =
+        controller.isPlaying ? pal.ok(playBtnTxt) : pal.warn(playBtnTxt);
+    final transportAnsi =
+        ' ${pal.muted('[|<]')} $playBtnAnsi ${pal.muted('[>|]')}  ';
+    const transportVisLen = 16; // ' [|<] [▶] [>|]  '
+
+    final timeAnsi = controller.isLiveStream
+        ? ' ${pal.ok('LIVE')}'
+        : ' ${pal.bright(formatDurationMs(controller.positionMs))}/${pal.muted(formatDurationMs(controller.durationMs))}';
+    final timeVisLen = CliConsole.visibleLength(timeAnsi);
+
+    final volBars = innerW >= 86 ? 8 : 6;
+    final volIconAnsi =
+        controller.isMuted ? pal.crimson('♪', bold: true) : pal.accent('♪');
+    final volMeterAnsi = CliConsole.volumeMeter(
+      controller.volume,
+      pal,
+      muted: controller.isMuted,
+      bars: volBars,
+    );
+    final volVisLen = CliConsole.visibleLength(volMeterAnsi);
+    final speedAnsi = pal.secondary('${controller.speed.toStringAsFixed(1)}x');
+    final speedVisLen = CliConsole.visibleLength(speedAnsi);
+
     final modeBadges = [
       if (controller.shuffle) pal.accent('[SHUF]'),
       if (controller.repeatMode != RepeatMode.off)
         pal.secondary('[${controller.repeatMode.label}]'),
     ].join(' ');
-    final badgeSeg = modeBadges.isNotEmpty ? '  $modeBadges' : '';
-    final badgePlainLen = (controller.shuffle ? 7 : 0) +
-        (controller.repeatMode != RepeatMode.off
-            ? controller.repeatMode.label.length + 3
-            : 0);
-    String seekLine;
-    if (controller.isLiveStream) {
-      final meterWidth = (innerW - 44 - badgePlainLen).clamp(10, 42);
-      final pulsePos = _frameTick % max(1, meterWidth);
-      final bar = [
-        for (var i = 0; i < meterWidth; i++)
-          (i - pulsePos).abs() <= 2 ? pal.accent('━') : pal.dim('─'),
-      ].join();
-      seekLine =
-          ' ${pal.ok('LIVE')} $bar  ${pal.muted('Громк. $volPct%')}  ${pal.secondary('${controller.speed.toStringAsFixed(1)}x')}$badgeSeg  ${pal.dim('(8 -> y найти трек)')}';
-    } else {
-      final barW = (innerW - 36 - badgePlainLen).clamp(14, 78);
-      final seekBar = CliConsole.progressBar(
-        controller.positionMs,
-        controller.durationMs,
-        pal,
-        width: barW,
-      );
-      seekLine =
-          ' $seekBar ${pal.bright(formatDurationMs(controller.positionMs))}/${pal.muted(formatDurationMs(controller.durationMs))}  ${pal.muted('Громк. $volPct%')}  ${pal.secondary('${controller.speed.toStringAsFixed(1)}x')}$badgeSeg';
-    }
+    final badgeSeg = modeBadges.isNotEmpty ? ' $modeBadges' : '';
+    final badgeVisLen = CliConsole.visibleLength(badgeSeg);
+
+    final rightControlsAnsi =
+        '$timeAnsi  $volIconAnsi $volMeterAnsi  $speedAnsi$badgeSeg';
+    final rightControlsVisLen =
+        timeVisLen + 2 + 1 + 1 + volVisLen + 2 + speedVisLen + badgeVisLen;
+
+    final barW = (innerW - transportVisLen - rightControlsVisLen - 1).clamp(8, 78);
+    final seekBar = CliConsole.gradientProgressBar(
+      controller.positionMs,
+      controller.durationMs,
+      pal,
+      width: barW,
+      bufferedMs: controller.bufferedMs,
+      live: controller.isLiveStream,
+      frameTick: _frameTick,
+    );
+
+    _seekRowY = dockStartY + 1;
+    _prevBtnHitbox = (x0: 2, x1: 6);
+    _playBtnHitbox = (x0: 7, x1: 10);
+    _nextBtnHitbox = (x0: 11, x1: 15);
+    _seekBarStartX = 1 + transportVisLen;
+    _seekBarWidth = barW;
+    final volIconX = 1 + transportVisLen + barW + timeVisLen + 2;
+    _muteBtnHitbox = (x0: volIconX, x1: volIconX + 2);
+    final volBarX = volIconX + 2;
+    _volBarHitbox = (x0: volBarX, x1: volBarX + volBars);
+
+    final seekLine = '$transportAnsi$seekBar$rightControlsAnsi';
 
     final hotkeysLine =
-        ' ${pal.dim('Space Пауза • s Сцена • w Discord • z/Z Перемеш. • o Настр. • G Графика • e 3D • 1..8 Вкладки • ? Помощь • Q Выход')}';
+        ' ${pal.dim('Ctrl+K Палитра • Ctrl+F Трек • q Очередь • Space • s Сцена • T Тема • o Настр • [/] Текст • ? • Q Выход')}';
     final statusLine = ' ${pal.secondary(_toast)}';
 
     return [
@@ -3412,24 +4641,24 @@ class ShirokiyTui {
   }
 
   List<String> _helpModalLines() => [
-        ' ${pal.primary('ГОРЯЧИЕ КЛАВИШИ SHIROKIY STUDIO 3.0', bold: true)} ${pal.dim('(Esc / Enter закрыть)')}',
+        ' ${pal.primary('ГОРЯЧИЕ КЛАВИШИ SHIROKIY STUDIO 4.0', bold: true)} ${pal.dim('(Esc / Enter закрыть)')}',
         '─' * 56,
+        '  Ctrl+K/P   Плавающая палитра команд (50+ действий с нечётким поиском)',
+        '  Ctrl+F     Быстрый поиск по трекам, плейлистам, истории прослушивания',
         '  1..8       Вкладки: Волна, Поиск, Артист, Медиатека, Плейлисты, EQ, Стат, Радио',
+        '  q          Фокус на Очередь: ↑/↓ • Enter игр • J/K двиг • Del уд • C очист • S сохр',
+        '  a / A / N  Добавить в конец очереди (a/A) или следующим (N); A в Сценах = A-B цикл',
         '  s / Esc    Сцена: Split -> Zen Обложка -> Cinema Текст -> Mini-Bar (авто при h<14)',
-        '  G          Графика обложки: HD Sixel -> HD Kitty -> Pixel HD ▀ -> Braille -> ASCII',
-        '  e / E      Эффект: 3D Ось -> Audio Halo -> Holo Glass -> Prism Assemble -> Clean',
-        '  H          Фон Zen Stage: Prism Wings -> Synth Horizon -> Vinyl Pulse -> Minimal',
-        '  o / O      Окно настроек: ЦАП, WASAPI Exclusive, тема, профиль, графика, EQ, скорость',
-        '  F1..F4     Вид 4 Медиа: Все треки (без дублей) / Альбомы / Исполнители / Любимые ♥',
-        '  v / Tab    6 визуализаторов  |  Справа: Текст (караоке) / Очередь / Загрузки',
-        '  RU / Мышь  Клавиши работают и на русской раскладке ЙЦУКЕН; клик и колесо мыши!',
-        '  Enter / BS Запуск / Открыть группу (альбом, артист) и BS Backspace назад',
-        '  Space      Пауза  |  n/b Трек  |  h/l ±5с  |  +/- Громк. |  m Качество |  T/P',
-        '  A / N      A Цикл A-B (в Плейлистах a: +трек) | N (в Медиа) Следующим в очередь',
-        '  z / Z / r  z Перемешивание | Z Перемешать альбом/плейлист/медиатеку | r Повтор',
+        '  G / e / H  Обложка: Sixel/Kitty/Pixel/ASCII • Эффект 3D/Halo/Holo • Фон Zen Stage',
+        '  [ / ] / \\  Сдвиг синхронного текста LRCLIB (-250 / +250 / сброс 0 мс)',
+        '  T / m / P  Тема (5 тем + Chameleon) • Качество (LDAC+/NoCen) • Профиль БД',
+        '  o / O      Настройки: ЦАП, WASAPI, Экспорт OBS, Медиа-клавиши, Таймер сна, Дубли',
+        '  F1..F4     Вид 4 Медиа: Все треки / Альбомы / Исполнители / Любимые ♥',
+        '  v / Tab    8 визуализаторов  |  Справа: Текст (караоке) / Очередь / Загрузки',
+        '  Мышь / RU  Клик по бару перемотки, кнопкам, громкости, вкладкам и очереди; ЙЦУКЕН OK',
+        '  Space      Пауза  |  n/b Трек  |  h/l ±5с  |  +/- Громк. |  z/Z Перемеш. |  r Повтор',
         '  w / W      Окно «Shirokiy Terminal» (полный терминал со звуком в Discord)',
         '  f / F / y  В Радио: ♥ станция / Избранное / Найти ICY-трек эфира в каталоге',
-        '  S / L      В Поиске S: Источник (Авто/Яндекс/VK/YT/SC) | В Медиа L: Скан треков на ПК',
-        '  /  и  :    Поиск (треки / фильтр / radio-browser.info) и Палитра (/ym /vk /scan)',
+        '  /  и  :    Поиск онлайн/фильтр и командная строка (/ym /vk /doctor /scan)',
       ];
 }

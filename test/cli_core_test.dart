@@ -150,7 +150,7 @@ void main() {
     expect(CliConsole.visibleLength(cut), 12);
   });
 
-  test('StudioVisualizer renders exact rows for all 6 modes', () {
+  test('StudioVisualizer renders exact rows for all 8 modes', () {
     final controller = PlayerController(
       initialProfile: LibraryProfile.cli,
       overrideDbPath: ':memory:',
@@ -158,7 +158,7 @@ void main() {
     addTearDown(controller.dispose);
     final viz = StudioVisualizer();
 
-    expect(VisualizerMode.values.length, 6);
+    expect(VisualizerMode.values.length, 8);
     for (final mode in VisualizerMode.values) {
       final rows = viz.renderLines(
         mode: mode,
@@ -513,7 +513,7 @@ void main() {
     // Russian layout hotkey 'щ' (= 'o') opens Settings Modal
     await tui.dispatchEvent(const TuiKeyEvent(TuiKey.char, char: 'щ'));
     final settingsFrame = tui.renderFrameString(110, 30);
-    expect(settingsFrame, contains('НАСТРОЙКИ SHIROKIY STUDIO 3.0'));
+    expect(settingsFrame, contains('НАСТРОЙКИ SHIROKIY STUDIO 4.0'));
     expect(settingsFrame, contains('WASAPI Exclusive'));
 
     // Toggle WASAPI Exclusive row inside Settings Modal

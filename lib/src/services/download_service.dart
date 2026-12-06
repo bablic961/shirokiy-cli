@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
@@ -74,6 +75,7 @@ class DownloadService {
     required AudioQualityMode qualityMode,
     String? targetPlaylistId,
     String? replaceTrackId,
+    int? playlistPosition,
     void Function(String stage)? onStatus,
     void Function(int received, int total)? onProgress,
   }) async {
@@ -183,8 +185,71 @@ class DownloadService {
         targetPlaylistId.isNotEmpty &&
         replaceTrackId == null) {
       _db.addTrackToPlaylist(targetPlaylistId, track.id);
+      if (playlistPosition != null) {
+        _db.db.execute(
+          'UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?',
+          [playlistPosition, targetPlaylistId, track.id],
+        );
+      }
     }
     return track;
+  }
+
+  Future<List<Track>> downloadTracksParallel(
+    List<RemoteTrack> tracks, {
+    required AudioQualityMode qualityMode,
+    String? targetPlaylistId,
+    int concurrency = 3,
+    void Function(int completed, int total, String currentTitle)? onProgress,
+  }) async {
+    if (tracks.isEmpty) return const [];
+    final workerCount = min(concurrency.clamp(1, 8), tracks.length);
+    final slots = List<Track?>.filled(tracks.length, null);
+    final errors = <Object>[];
+
+    var nextIdx = 0;
+    var completed = 0;
+
+    Future<void> worker() async {
+      while (nextIdx < tracks.length) {
+        final idx = nextIdx++;
+        final remote = tracks[idx];
+        try {
+          final saved = await downloadTrack(
+            remote,
+            qualityMode: qualityMode,
+            targetPlaylistId: null,
+          );
+          slots[idx] = saved;
+        } catch (e) {
+          errors.add(e);
+        } finally {
+          completed++;
+          onProgress?.call(completed, tracks.length, remote.title);
+        }
+      }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < workerCount; i++) worker(),
+    ]);
+
+    final ordered = <Track>[
+      for (final t in slots)
+        if (t != null) t,
+    ];
+
+    if (ordered.isEmpty && errors.isNotEmpty) {
+      throw errors.first;
+    }
+
+    if (targetPlaylistId != null && targetPlaylistId.isNotEmpty) {
+      for (final t in ordered) {
+        _db.addTrackToPlaylist(targetPlaylistId, t.id);
+      }
+    }
+
+    return ordered;
   }
 
   Future<String> _downloadStandard(

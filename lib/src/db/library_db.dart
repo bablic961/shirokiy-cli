@@ -379,6 +379,196 @@ class LibraryDb {
         .toList();
   }
 
+  List<Track> getRecentHistoryTracks({int limit = 30}) {
+    if (limit <= 0) return const [];
+    final fetchLimit = limit * 2;
+    final rows = db.select('''
+      SELECT
+        ph.track_id AS id,
+        COALESCE(NULLIF(t.title, ''), ph.title) AS title,
+        COALESCE(NULLIF(t.artist, ''), ph.artist) AS artist,
+        COALESCE(NULLIF(t.album, ''), NULLIF(ph.album, '')) AS album,
+        COALESCE(NULLIF(t.artwork_path, ''), NULLIF(ph.artwork_path, '')) AS artwork_path,
+        COALESCE(NULLIF(t.file_path, ''), ph.file_path) AS file_path,
+        CASE
+          WHEN COALESCE(t.duration_ms, 0) > 0 THEN t.duration_ms
+          ELSE ph.duration_ms
+        END AS duration_ms,
+        t.bitrate_kbps AS bitrate_kbps,
+        t.source_url AS source_url,
+        MAX(ph.played_at) AS last_played
+      FROM play_history ph
+      LEFT JOIN tracks t ON t.id = ph.track_id
+      GROUP BY ph.track_id
+      ORDER BY last_played DESC, MAX(ph.id) DESC
+      LIMIT ?
+    ''', [fetchLimit]);
+
+    final seenIds = <String>{};
+    final seenKeys = <String>{};
+    final out = <Track>[];
+    for (final r in rows) {
+      final id = r['id'] as String;
+      if (!seenIds.add(id)) continue;
+      final title = (r['title'] as String?) ?? '';
+      final artist = (r['artist'] as String?) ?? '';
+      final normKey = _normalizeDedupeKey(artist, title);
+      if (normKey != '|' && !seenKeys.add(normKey)) continue;
+
+      out.add(
+        Track(
+          id: id,
+          title: title,
+          artist: artist,
+          album: r['album'] as String?,
+          filePath: r['file_path'] as String,
+          artworkPath: r['artwork_path'] as String?,
+          durationMs: (r['duration_ms'] as int?) ?? 0,
+          bitrateKbps: r['bitrate_kbps'] as int?,
+          sourceUrl: r['source_url'] as String?,
+          addedAt: DateTime.fromMillisecondsSinceEpoch(
+            (r['last_played'] as int?) ?? 0,
+          ),
+        ),
+      );
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  static String _normalizeDedupeKey(String artist, String title) {
+    String norm(String s) =>
+        s.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    return '${norm(artist)}|${norm(title)}';
+  }
+
+  static int _dedupeScore(Track t) {
+    var score = 0;
+    final isLocal = !t.isRemote && !t.isStreamUrl;
+    if (isLocal && File(t.filePath).existsSync()) {
+      score += 10000000;
+    } else if (isLocal) {
+      score += 1000000;
+    }
+    score += (t.bitrateKbps ?? 0) * 10;
+    if (t.artworkPath != null && t.artworkPath!.isNotEmpty) score += 3;
+    if (t.album != null && t.album!.isNotEmpty) score += 2;
+    if (t.durationMs > 0) score += 1;
+    return score;
+  }
+
+  int removeDuplicateTracks() {
+    final all = getAllTracks();
+    final groups = <String, List<Track>>{};
+    for (final t in all) {
+      final key = _normalizeDedupeKey(t.artist, t.title);
+      if (key == '|') continue;
+      groups.putIfAbsent(key, () => <Track>[]).add(t);
+    }
+
+    final duplicateGroups =
+        groups.values.where((g) => g.length > 1).toList();
+    if (duplicateGroups.isEmpty) return 0;
+
+    var removed = 0;
+    final favs = loadFavoriteIds();
+    var favsChanged = false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    db.execute('BEGIN');
+    try {
+      for (final group in duplicateGroups) {
+        group.sort((a, b) {
+          final cmp = _dedupeScore(b).compareTo(_dedupeScore(a));
+          if (cmp != 0) return cmp;
+          return b.addedAt.compareTo(a.addedAt);
+        });
+        final keeper = group.first;
+        for (var i = 1; i < group.length; i++) {
+          final dup = group[i];
+          final plRows = db.select(
+            'SELECT playlist_id, position, added_at FROM playlist_tracks WHERE track_id = ?',
+            [dup.id],
+          );
+          for (final pl in plRows) {
+            final plId = pl['playlist_id'] as String;
+            final pos = (pl['position'] as int?) ?? 0;
+            final added = (pl['added_at'] as int?) ?? now;
+            db.execute(
+              '''
+              INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at)
+              VALUES (?, ?, ?, ?)
+              ''',
+              [plId, keeper.id, pos, added],
+            );
+            db.execute(
+              'UPDATE playlists SET updated_at = ? WHERE id = ?',
+              [now, plId],
+            );
+          }
+
+          if (favs.remove(dup.id)) {
+            favs.add(keeper.id);
+            favsChanged = true;
+          }
+
+          db.execute('DELETE FROM tracks WHERE id = ?', [dup.id]);
+          removed++;
+        }
+      }
+
+      db.execute(
+        'DELETE FROM playlist_tracks WHERE track_id NOT IN (SELECT id FROM tracks)',
+      );
+      db.execute('COMMIT');
+    } catch (_) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+
+    if (favsChanged) {
+      saveFavoriteIds(favs);
+    }
+    return removed;
+  }
+
+  List<String> getSearchHistory({int limit = 20}) {
+    if (limit <= 0) return const [];
+    final raw = getSetting('cli_search_history_v1');
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final out = <String>[];
+      final seen = <String>{};
+      for (final item in decoded) {
+        final q = item.toString().trim();
+        if (q.isEmpty) continue;
+        if (!seen.add(q.toLowerCase())) continue;
+        out.add(q);
+        if (out.length >= limit) break;
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  void addSearchHistory(String query) {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return;
+    final current = getSearchHistory(limit: 50);
+    final updated = <String>[
+      trimmed,
+      for (final q in current)
+        if (q.toLowerCase() != trimmed.toLowerCase()) q,
+    ];
+    if (updated.length > 50) {
+      updated.removeRange(50, updated.length);
+    }
+    setSetting('cli_search_history_v1', jsonEncode(updated));
+  }
+
   ListeningStats getListeningStats({Duration? window}) {
     final minMs = window == null
         ? 0
