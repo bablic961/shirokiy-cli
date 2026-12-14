@@ -73,7 +73,9 @@ enum TuiKey {
   f3,
   f4,
   f5,
+  f6,
   mouseClick,
+  mouseDrag,
   mouseWheelUp,
   mouseWheelDown,
   char,
@@ -259,6 +261,15 @@ class WinTuiInput {
                   mouseY: my,
                 ),
               );
+            } else if ((evtFlags & 0x0001) != 0 && (btnState & 0x0001) != 0) {
+              events.add(
+                TuiKeyEvent(
+                  TuiKey.mouseDrag,
+                  mouseX: mx,
+                  mouseY: my,
+                  mouseButton: 1,
+                ),
+              );
             } else if (evtFlags == 0 && (btnState & 0x0001) != 0) {
               events.add(
                 TuiKeyEvent(
@@ -266,6 +277,15 @@ class WinTuiInput {
                   mouseX: mx,
                   mouseY: my,
                   mouseButton: 1,
+                ),
+              );
+            } else if (evtFlags == 0 && (btnState & 0x0002) != 0) {
+              events.add(
+                TuiKeyEvent(
+                  TuiKey.mouseClick,
+                  mouseX: mx,
+                  mouseY: my,
+                  mouseButton: 2,
                 ),
               );
             }
@@ -322,6 +342,7 @@ class WinTuiInput {
             0x72 => const TuiKeyEvent(TuiKey.f3),
             0x73 => const TuiKeyEvent(TuiKey.f4),
             0x74 => const TuiKeyEvent(TuiKey.f5),
+            0x75 => const TuiKeyEvent(TuiKey.f6),
             0xB0 => const TuiKeyEvent(TuiKey.mediaNext),
             0xB1 => const TuiKeyEvent(TuiKey.mediaPrev),
             0xB2 => const TuiKeyEvent(TuiKey.mediaStop),
@@ -413,8 +434,9 @@ class WinTuiInput {
     }
   }
 
-  /// Queries terminal cell pixel dimensions once via XTWINOPS (`CSI 16 t`)
-  /// so HD Sixel and cover aspect ratios match the active Windows Terminal font.
+  /// Queries terminal cell pixel dimensions once via XTWINOPS (`CSI 16 t` and
+  /// fallback `CSI 14 t`) so HD Sixel and cover aspect ratios match the active
+  /// Windows Terminal font exactly without ever overflowing borders.
   Future<void> probeCellPixelSize() async {
     if (!Platform.isWindows ||
         _handle == -1 ||
@@ -424,15 +446,16 @@ class WinTuiInput {
       return;
     }
     try {
-      stdout.write('\x1B[16t');
+      // Query both cell pixel size (CSI 16 t -> CSI 6;H;Wt) and window pixel size (CSI 14 t -> CSI 4;H;Wt)
+      stdout.write('\x1B[16t\x1B[14t');
       final buf = StringBuffer();
       final countPtr = calloc<Uint32>();
       final readPtr = calloc<Uint32>();
-      final recBuf = calloc<Uint8>(32 * _inputRecordBytes);
+      final recBuf = calloc<Uint8>(64 * _inputRecordBytes);
       try {
-        for (var attempt = 0; attempt < 8; attempt++) {
+        for (var attempt = 0; attempt < 14; attempt++) {
           if (_getNumEvents!(_handle, countPtr) != 0 && countPtr.value > 0) {
-            final toRead = countPtr.value.clamp(1, 32);
+            final toRead = countPtr.value.clamp(1, 64);
             if (_readInput!(_handle, recBuf, toRead, readPtr) != 0) {
               final n = readPtr.value;
               for (var i = 0; i < n; i++) {
@@ -450,9 +473,10 @@ class WinTuiInput {
                 }
               }
             }
-            if (buf.toString().contains('t')) break;
+            final cur = buf.toString();
+            if (cur.contains('[6;') && cur.contains('t')) break;
           }
-          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await Future<void>.delayed(const Duration(milliseconds: 12));
         }
       } finally {
         calloc.free(countPtr);
@@ -460,11 +484,10 @@ class WinTuiInput {
         calloc.free(recBuf);
       }
       final raw = buf.toString();
-      final m = RegExp(r'\x1B\[6;(\d+);(\d+)t').firstMatch(raw) ??
-          RegExp(r'\[6;(\d+);(\d+)t').firstMatch(raw);
-      if (m != null) {
-        final h = int.tryParse(m.group(1) ?? '');
-        final w = int.tryParse(m.group(2) ?? '');
+      final m6 = RegExp(r'\[6;(\d+);(\d+)t').firstMatch(raw);
+      if (m6 != null) {
+        final h = int.tryParse(m6.group(1) ?? '');
+        final w = int.tryParse(m6.group(2) ?? '');
         if (h != null &&
             w != null &&
             h >= 8 &&
@@ -473,6 +496,24 @@ class WinTuiInput {
             w <= 40) {
           CliConsole.cellPixelHeight = h;
           CliConsole.cellPixelWidth = w;
+          CliConsole.cellPixelSizeProbed = true;
+          return;
+        }
+      }
+      final m4 = RegExp(r'\[4;(\d+);(\d+)t').firstMatch(raw);
+      if (m4 != null) {
+        final winH = int.tryParse(m4.group(1) ?? '');
+        final winW = int.tryParse(m4.group(2) ?? '');
+        final cols = CliConsole.width;
+        final rows = CliConsole.height;
+        if (winH != null && winW != null && cols > 10 && rows > 5) {
+          final w = (winW / cols).floor();
+          final h = (winH / rows).floor();
+          if (h >= 8 && h <= 64 && w >= 4 && w <= 40) {
+            CliConsole.cellPixelHeight = h;
+            CliConsole.cellPixelWidth = w;
+            CliConsole.cellPixelSizeProbed = true;
+          }
         }
       }
     } catch (_) {}

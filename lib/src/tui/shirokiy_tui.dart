@@ -11,8 +11,10 @@ import '../services/lyrics_service.dart';
 import '../services/radio_service.dart';
 import '../terminal/win_console.dart';
 import '../terminal/win_tui_input.dart';
+import 'cinema_stage_renderer.dart';
 import 'command_palette.dart';
 import 'discord_stream_window.dart';
+import 'psx_cd_mode/psx_cd_mode.dart';
 import 'studio_visualizer.dart';
 import 'terminal_cover_art.dart';
 
@@ -42,12 +44,14 @@ enum StudioStageView {
   split,
   zenStage,
   cinemaLyrics,
+  cinemaStage,
   miniBar;
 
   String get label => switch (this) {
         StudioStageView.split => 'Studio Split',
         StudioStageView.zenStage => 'Zen Обложка',
         StudioStageView.cinemaLyrics => 'Cinema Текст',
+        StudioStageView.cinemaStage => 'Cinema Stage',
         StudioStageView.miniBar => 'Mini-Bar',
       };
 
@@ -122,6 +126,8 @@ class ShirokiyTui {
     this.shell, {
     this.startDiscordWindow = false,
     this.standaloneWindow = false,
+    this.startPsxCdMode = false,
+    this.startPsxVinylMode = false,
   }) {
     _visualizerMode = VisualizerMode.fromStorage(
       controller.db.getSetting('cli_visualizer_mode'),
@@ -138,12 +144,58 @@ class ShirokiyTui {
     stageView = StudioStageView.fromStorage(
       controller.db.getSetting('cli_stage_view'),
     );
+    psxMode = PsxCdModeScreen(
+      controller: controller,
+      coverCache: _coverCache,
+    );
+    if (startPsxCdMode || startPsxVinylMode) {
+      if (startPsxVinylMode) {
+        psxMode.cdController.setDeckMode(PsxDeckMode.vinyl);
+      }
+      psxCdMode = true;
+      psxMode.onEnter();
+    }
   }
 
   final PlayerController controller;
   final ReplShell shell;
   final bool startDiscordWindow;
   final bool standaloneWindow;
+  final bool startPsxCdMode;
+  final bool startPsxVinylMode;
+  late final PsxCdModeScreen psxMode;
+  bool psxCdMode = false;
+
+  /// Instantly toggles the isolated 3D PSX CD / Vinyl Player & Shelf screen (`F5` / `F6`)
+  /// without interrupting active audio playback.
+  void togglePsxCdMode({PsxDeckMode? targetDeck}) {
+    if (targetDeck != null && psxCdMode && psxMode.cdController.deckMode != targetDeck) {
+      psxMode.cdController.setDeckMode(targetDeck);
+      _forceClearNextFrame = true;
+      _toast = targetDeck == PsxDeckMode.vinyl
+          ? '3D Виниловый проигрыватель (SL-1200X • F6 выйти, V — CD)'
+          : '3D PSX CD-плеер (PSX-1000 • F5 выйти, V — Винил)';
+      return;
+    }
+    psxCdMode = !psxCdMode;
+    _forceClearNextFrame = true;
+    if (psxCdMode) {
+      if (targetDeck != null) {
+        psxMode.cdController.setDeckMode(targetDeck);
+      }
+      _showHelpModal = false;
+      _showSettingsModal = false;
+      _promptKind = _InputPromptKind.none;
+      _commandPalette.close();
+      _quickFinder.close();
+      psxMode.onEnter();
+      _toast = psxMode.cdController.isVinylMode
+          ? '3D Виниловый проигрыватель (F6 — вернуться, V — CD)'
+          : '3D PSX CD-плеер (F5 — вернуться, V — Винил)';
+    } else {
+      _toast = 'Выход из 3D PSX-режима';
+    }
+  }
   final DiscordStreamWindow _discordWindow = DiscordStreamWindow();
   final StudioVisualizer _visualizer = StudioVisualizer();
   final TerminalCoverCache _coverCache = TerminalCoverCache();
@@ -224,6 +276,17 @@ class ShirokiyTui {
   (int, int, int)? _chameleonAccent;
   String? _lastWrittenFrame;
   bool _forceClearNextFrame = false;
+
+  // Cinema Stage state, sub-tick clock smoothing & adaptive palette cache
+  final CinemaDiscState _cinemaDiscState = CinemaDiscState();
+  final Stopwatch _posSyncWatch = Stopwatch();
+  int _posSyncBaseMs = 0;
+  String _posSyncTrackKey = '';
+  bool _posSyncWasPlaying = false;
+  double _posSyncSpeed = 1.0;
+  String? _adaptivePaletteKey;
+  CoverBitmap? _adaptivePaletteBmp;
+  CoverAdaptivePalette? _adaptivePalette;
 
   // Async state
   String _toast =
@@ -357,14 +420,19 @@ class ShirokiyTui {
     final cols = _discordWindow.termCols;
     final rows = _discordWindow.termRows;
     final savedStyle = _coverStyle;
+    final savedPsxGfx = psxMode.graphicsBackend;
     if (savedStyle.isGraphicsProtocol) {
       _coverStyle = CoverRenderStyle.pixelHd;
+    }
+    if (savedPsxGfx.isPixelGraphics) {
+      psxMode.graphicsBackend = PsxGraphicsBackend.halfBlock;
     }
     try {
       final ansiFrame = renderFrameString(cols, rows);
       _discordWindow.updateTerminalFrame(ansiFrame, cols, rows);
     } finally {
       _coverStyle = savedStyle;
+      psxMode.graphicsBackend = savedPsxGfx;
     }
   }
 
@@ -415,9 +483,22 @@ class ShirokiyTui {
     StudioStageView? lastView;
     bool? lastModal;
     CoverRenderStyle? lastStyle;
+    bool? lastPsxMode;
+    PsxGraphicsBackend? lastPsxGfx;
+    PsxDeckMode? lastPsxDeck;
+    final loopWatch = Stopwatch();
+    final frameWorkWatch = Stopwatch();
+    final paceClock = Stopwatch()..start();
+    var nextPsxDeadlineUs = paceClock.elapsedMicroseconds;
+    if (attachConsole) {
+      CliConsole.enableHighResTimer();
+    }
 
     try {
       while (!_quitRequested) {
+        loopWatch
+          ..reset()
+          ..start();
         if (standaloneWindow && !_discordWindow.isOpen) break;
 
         List<TuiKeyEvent> keys = const [];
@@ -455,50 +536,101 @@ class ShirokiyTui {
             final needsClear = lastView != stageView ||
                 lastModal != modalActive ||
                 lastStyle != _coverStyle ||
+                lastPsxMode != psxCdMode ||
+                (psxCdMode && lastPsxGfx != psxMode.graphicsBackend) ||
+                (psxCdMode && lastPsxDeck != psxMode.cdController.deckMode) ||
                 _input.windowResized ||
                 _forceClearNextFrame;
+            final canDiffPsx = !needsClear &&
+                psxCdMode &&
+                !modalActive &&
+                lastPsxMode == true &&
+                lastPsxGfx == psxMode.graphicsBackend &&
+                _lastWrittenFrame != null;
+            if (needsClear && psxCdMode) {
+              psxMode.resetDifferentialCache();
+            }
             _input.windowResized = false;
             _forceClearNextFrame = false;
             lastView = stageView;
             lastModal = modalActive;
             lastStyle = _coverStyle;
+            lastPsxMode = psxCdMode;
+            lastPsxGfx = psxMode.graphicsBackend;
+            lastPsxDeck = psxMode.cdController.deckMode;
 
             final isAnimating = controller.isPlaying ||
                 controller.isResolving ||
                 controller.isBuffering ||
+                (psxCdMode && psxMode.isAnimating) ||
                 _isBusy;
             final advanceTick =
                 isAnimating || keys.isNotEmpty || needsClear || _lastWrittenFrame == null;
 
+            frameWorkWatch
+              ..reset()
+              ..start();
             var frame = _renderFrameWithGraphicsInternal(
               CliConsole.width,
               CliConsole.height,
               advanceTick: advanceTick,
+              allowDifferentialPsx: canDiffPsx,
             );
             if (needsClear || frame != _lastWrittenFrame) {
               _lastWrittenFrame = frame;
               if (needsClear) {
-                final clearSeq = '${TerminalCoverRenderer.clearKittyGraphics}\x1B[2J';
+                final clearSeq =
+                    '${CliConsole.supportsKittyGraphics ? TerminalCoverRenderer.clearKittyGraphics : ''}\x1B[2J';
                 frame = frame.startsWith('\x1B[?2026h')
                     ? '\x1B[?2026h$clearSeq${frame.substring('\x1B[?2026h'.length)}'
                     : '$clearSeq$frame';
               }
               stdout.write(frame);
             }
+            frameWorkWatch.stop();
+            if (psxCdMode && !modalActive && advanceTick) {
+              psxMode.reportFrameTimeMs(frameWorkWatch.elapsedMicroseconds / 1000.0);
+            }
           } catch (e) {
             _toast = 'Сбой кадра: $e';
           }
         }
-        await Future<void>.delayed(
-          Duration(
-            milliseconds:
-                (attachConsole && _coverStyle == CoverRenderStyle.hdSixel)
-                    ? 110
-                    : 66,
-          ),
-        );
+        loopWatch.stop();
+        final int delayMs;
+        if (psxCdMode) {
+          final psxActive = controller.isPlaying ||
+              psxMode.isAnimating ||
+              keys.isNotEmpty;
+          if (psxActive) {
+            // Deadline-locked 60 FPS (16,667 us) with 1ms Windows timer precision!
+            const targetStepUs = 16667;
+            final nowUs = paceClock.elapsedMicroseconds;
+            nextPsxDeadlineUs += targetStepUs;
+            if (nextPsxDeadlineUs < nowUs - targetStepUs) {
+              nextPsxDeadlineUs = nowUs;
+            }
+            final remUs = nextPsxDeadlineUs - nowUs;
+            delayMs = remUs > 1500 ? (remUs ~/ 1000) : 0;
+          } else {
+            nextPsxDeadlineUs = paceClock.elapsedMicroseconds;
+            delayMs = 33;
+          }
+        } else {
+          nextPsxDeadlineUs = paceClock.elapsedMicroseconds;
+          final targetMs =
+              (attachConsole && _coverStyle == CoverRenderStyle.hdSixel)
+                  ? 80
+                  : 50;
+          delayMs = max(4, targetMs - loopWatch.elapsedMilliseconds);
+        }
+        if (delayMs > 0) {
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
+        } else {
+          await Future<void>.delayed(Duration.zero);
+        }
       }
     } finally {
+      CliConsole.disableHighResTimer();
       try {
         controller.saveSession(
           activeTabName: activeTab.name,
@@ -518,9 +650,30 @@ class ShirokiyTui {
     }
   }
 
+  void syncLyricsFromCache() {
+    final t = controller.currentTrack;
+    if (t == null) {
+      _lyricsTrackKey = null;
+      _lyricsResult = null;
+      _lyricsLoading = false;
+      return;
+    }
+    final key = '${t.artist}|${t.title}';
+    final cached = controller.lyricsService.getCached(
+      artist: t.artist,
+      title: t.title,
+    );
+    if (cached != null) {
+      _lyricsTrackKey = key;
+      _lyricsResult = cached;
+      _lyricsLoading = false;
+    }
+  }
+
   void _maybeFetchLyricsForCurrent() {
     final t = controller.currentTrack;
     if (t == null) return;
+    syncLyricsFromCache();
     final key = '${t.artist}|${t.title}';
     if (_lyricsTrackKey == key || _lyricsLoading) return;
     _lyricsTrackKey = key;
@@ -537,6 +690,63 @@ class ShirokiyTui {
         if (_lyricsTrackKey == key) _lyricsResult = res;
       }).catchError((_) {}).whenComplete(() => _lyricsLoading = false),
     );
+  }
+
+  int _smoothedPositionMs() {
+    final rawPos = controller.positionMs;
+    final t = controller.currentTrack;
+    final tKey = t == null ? '' : '${t.id}|${t.title}';
+    if (!controller.isPlaying ||
+        t == null ||
+        controller.isResolving ||
+        controller.isBuffering ||
+        controller.isLiveStream) {
+      _posSyncWatch
+        ..stop()
+        ..reset();
+      _posSyncBaseMs = rawPos;
+      _posSyncTrackKey = tKey;
+      _posSyncWasPlaying = false;
+      return rawPos;
+    }
+
+    if (!_posSyncWasPlaying ||
+        _posSyncTrackKey != tKey ||
+        rawPos != _posSyncBaseMs ||
+        (controller.speed - _posSyncSpeed).abs() > 0.01) {
+      _posSyncBaseMs = rawPos;
+      _posSyncTrackKey = tKey;
+      _posSyncWasPlaying = true;
+      _posSyncSpeed = controller.speed;
+      _posSyncWatch
+        ..reset()
+        ..start();
+      return rawPos;
+    }
+
+    final extra = (_posSyncWatch.elapsedMilliseconds * controller.speed)
+        .round()
+        .clamp(0, 450);
+    final est = rawPos + extra;
+    final dur = controller.durationMs;
+    return dur > 0 ? est.clamp(0, dur) : est;
+  }
+
+  CoverAdaptivePalette _resolveAdaptivePalette(CoverBitmap? bmp) {
+    final key = '${_trackSeedKey()}|${_activePalette.name}|${bmp != null}';
+    if (_adaptivePaletteKey == key &&
+        identical(_adaptivePaletteBmp, bmp) &&
+        _adaptivePalette != null) {
+      return _adaptivePalette!;
+    }
+    final extracted = TerminalCoverRenderer.extractAdaptivePalette(
+      bmp,
+      fallback: _activePalette,
+    );
+    _adaptivePaletteKey = key;
+    _adaptivePaletteBmp = bmp;
+    _adaptivePalette = extracted;
+    return extracted;
   }
 
   bool get _isAnyModalOpen =>
@@ -579,6 +789,10 @@ class ShirokiyTui {
         setStageView: (v) {
           stageView = v;
           controller.db.setSetting('cli_stage_view', stageView.name);
+          if (stageView != StudioStageView.split &&
+              stageView != StudioStageView.cinemaLyrics) {
+            _queueFocused = false;
+          }
         },
         setVisualizerMode: (m) {
           _visualizerMode = m;
@@ -587,7 +801,7 @@ class ShirokiyTui {
         cycleCoverStyle: () {
           _coverStyle = _coverStyle.next;
           controller.db.setSetting('cli_cover_style', _coverStyle.name);
-          _toast = 'Графика обложек: ${_coverStyle.label}';
+          _toast = 'Графика обложек: ${_coverStyleDisplayLabel(_coverStyle)}';
         },
         cycleCoverFx: () {
           _coverFx = _coverFx.next;
@@ -638,6 +852,8 @@ class ShirokiyTui {
         },
         setToast: (msg) => _toast = msg,
         requestQuit: () => _quitRequested = true,
+        togglePsxCdMode: () => togglePsxCdMode(targetDeck: PsxDeckMode.cd),
+        openPsxVinylMode: () => togglePsxCdMode(targetDeck: PsxDeckMode.vinyl),
       ),
     );
   }
@@ -841,9 +1057,32 @@ class ShirokiyTui {
     }
 
     if (ev.key == TuiKey.mouseClick ||
+        ev.key == TuiKey.mouseDrag ||
         ev.key == TuiKey.mouseWheelUp ||
         ev.key == TuiKey.mouseWheelDown) {
+      if (psxCdMode &&
+          !_commandPalette.isOpen &&
+          !_quickFinder.isOpen &&
+          !_showHelpModal &&
+          !_showSettingsModal) {
+        await psxMode.handleKey(ev);
+        if (psxMode.consumeExitRequest()) {
+          togglePsxCdMode();
+        }
+        return;
+      }
+      if (ev.key == TuiKey.mouseDrag) return;
       await _handleMouseEvent(ev);
+      return;
+    }
+
+    if (ev.key == TuiKey.f5) {
+      togglePsxCdMode(targetDeck: PsxDeckMode.cd);
+      return;
+    }
+
+    if (ev.key == TuiKey.f6) {
+      togglePsxCdMode(targetDeck: PsxDeckMode.vinyl);
       return;
     }
 
@@ -923,6 +1162,14 @@ class ShirokiyTui {
 
     if (_promptKind != _InputPromptKind.none) {
       await _handlePromptKey(ev);
+      return;
+    }
+
+    if (psxCdMode) {
+      await psxMode.handleKey(ev);
+      if (psxMode.consumeExitRequest()) {
+        togglePsxCdMode();
+      }
       return;
     }
 
@@ -1115,7 +1362,7 @@ class ShirokiyTui {
       case 'G':
         _coverStyle = _coverStyle.next;
         controller.db.setSetting('cli_cover_style', _coverStyle.name);
-        _toast = 'Графика обложек: ${_coverStyle.label}';
+        _toast = 'Графика обложек: ${_coverStyleDisplayLabel(_coverStyle)}';
         return;
       case 'H':
         _zenBackdrop = _zenBackdrop.next;
@@ -1996,7 +2243,7 @@ class ShirokiyTui {
         final styles = CoverRenderStyle.values;
         _coverStyle = styles[(_coverStyle.index + dir + styles.length) % styles.length];
         controller.db.setSetting('cli_cover_style', _coverStyle.name);
-        _toast = 'Графика обложек: ${_coverStyle.label}';
+        _toast = 'Графика обложек: ${_coverStyleDisplayLabel(_coverStyle)}';
       case 6: // Эффект обложки
         final fxs = CoverMotionFx.values;
         _coverFx = fxs[(_coverFx.index + dir + fxs.length) % fxs.length];
@@ -2238,6 +2485,10 @@ class ShirokiyTui {
           mx < _stageBadgeHitbox!.x1) {
         stageView = stageView.next;
         controller.db.setSetting('cli_stage_view', stageView.name);
+        if (stageView != StudioStageView.split &&
+            stageView != StudioStageView.cinemaLyrics) {
+          _queueFocused = false;
+        }
         _toast = 'Вид сцены: ${stageView.label}';
         return;
       }
@@ -2883,8 +3134,24 @@ class ShirokiyTui {
           entry.status = '$done/$total: $title';
         },
       );
-      entry.status = '✔ Готово (${saved.length}/${tracks.length} т.)';
-      _toast = 'Альбом «${alb.title}» скачан (${saved.length} т.) в плейлист!';
+      if (saved.length == tracks.length) {
+        entry.status = '✔ Готово (${saved.length}/${tracks.length} т.)';
+        _toast = 'Альбом «${alb.title}» скачан (${saved.length}/${tracks.length} т.) в плейлист!';
+      } else {
+        final savedKeys = saved
+            .map((t) => '${t.artist.trim().toLowerCase()}|${t.title.trim().toLowerCase()}')
+            .toSet();
+        final missed = tracks
+            .where((rt) => !savedKeys
+                .contains('${rt.artist.trim().toLowerCase()}|${rt.title.trim().toLowerCase()}'))
+            .map((rt) => rt.title)
+            .toList();
+        final missedCount = tracks.length - saved.length;
+        entry.status = '⚠ ${saved.length}/${tracks.length} т. (ошибка: $missedCount)';
+        final sampleMissed = missed.isNotEmpty ? ' — не найден: ${missed.take(2).join(', ')}' : '';
+        _toast =
+            'Альбом «${alb.title}»: скачано ${saved.length}/${tracks.length}$sampleMissed';
+      }
     } catch (e) {
       entry.status = '✖ Ошибка';
       _toast = 'Ошибка скачивания альбома: $e';
@@ -3018,14 +3285,35 @@ class ShirokiyTui {
   String renderFrameWithGraphics(int totalW, int totalH) =>
       _renderFrameWithGraphicsInternal(totalW, totalH, advanceTick: true);
 
+  String _coverStyleDisplayLabel(CoverRenderStyle style) {
+    if (style == CoverRenderStyle.hdKitty && !CliConsole.supportsKittyGraphics) {
+      return CliConsole.supportsSixelGraphics
+          ? 'HD Kitty→Sixel'
+          : 'HD Kitty→Pixel ▀';
+    }
+    if (style == CoverRenderStyle.hdSixel && !CliConsole.supportsSixelGraphics) {
+      return 'HD Sixel→Pixel ▀';
+    }
+    return style.label;
+  }
+
   String _renderFrameWithGraphicsInternal(
     int totalW,
     int totalH, {
     required bool advanceTick,
+    bool allowDifferentialPsx = false,
   }) {
     final textFrame = renderFrameString(totalW, totalH, advanceTick: advanceTick);
-    final clearKitty = _coverStyle == CoverRenderStyle.hdKitty &&
-            _pendingGraphicsOverlays.isNotEmpty
+    if (allowDifferentialPsx &&
+        psxCdMode &&
+        !_isAnyModalOpen &&
+        psxMode.lastDifferentialFrame != null) {
+      return '\x1B[?2026h\x1B[?25l${psxMode.lastDifferentialFrame!}\x1B[?2026l';
+    }
+    final usesNativeKitty = CliConsole.supportsKittyGraphics &&
+        (_coverStyle == CoverRenderStyle.hdKitty ||
+            (psxCdMode && psxMode.effectiveGraphicsBackend == PsxGraphicsBackend.kitty));
+    final clearKitty = usesNativeKitty && _pendingGraphicsOverlays.isNotEmpty
         ? TerminalCoverRenderer.clearKittyGraphics
         : '';
     return '\x1B[?2026h$clearKitty$textFrame${_pendingGraphicsOverlays.join()}\x1B[?2026l';
@@ -3060,6 +3348,7 @@ class ShirokiyTui {
     }
     _pendingGraphicsOverlays.clear();
     _resetFrameHitboxes();
+    syncLyricsFromCache();
     _activePalette = _resolveActivePalette();
 
     final isCompact = totalH < 14 || stageView == StudioStageView.miniBar;
@@ -3078,7 +3367,19 @@ class ShirokiyTui {
 
     var lines = <String>[];
 
-    if (isCompact) {
+    if (psxCdMode && h >= 8) {
+      lines = psxMode.renderLines(
+        w,
+        h,
+        palette: _activePalette,
+        positionMs: _smoothedPositionMs(),
+        advanceTick: advanceTick,
+      );
+      final psxOverlay = psxMode.lastGraphicsOverlay;
+      if (psxOverlay != null && !_isAnyModalOpen) {
+        _pendingGraphicsOverlays.add(psxOverlay);
+      }
+    } else if (isCompact) {
       lines.addAll(_renderMiniBar(w, h, bdr));
     } else {
       // Top bar (2 rows)
@@ -3101,6 +3402,47 @@ class ShirokiyTui {
           lines.add('${bdr('│')}$line${bdr('│')}');
         }
         lines.add('${bdr('├')}${bdr('─' * (w - 2))}${bdr('┤')}');
+      } else if (stageView == StudioStageView.cinemaStage) {
+        final innerW = w - 2;
+        final posMs = _smoothedPositionMs();
+        final t = controller.currentTrack;
+        final coverPx = max(48, min(140, (innerW * 0.44).round() * 2));
+        final CoverBitmap? coverBmp =
+            t != null ? _coverForCurrentTrack(coverPx, coverPx) : null;
+        final adaptivePal = _resolveAdaptivePalette(coverBmp);
+        final spectrum = controller.spectrumService.sample(
+          positionMs: posMs,
+          isPlaying: controller.isPlaying,
+          isStream: controller.isLiveStream,
+          frameTick: _frameTick,
+          volume: controller.isMuted ? 0.0 : controller.volume,
+        );
+        final rows = CinemaStageRenderer.renderFrame(
+          innerW: innerW,
+          bodyH: bodyH,
+          cover: coverBmp,
+          palette: adaptivePal,
+          spectrum: spectrum,
+          lyrics: _lyricsResult,
+          isLyricsLoading: _lyricsLoading,
+          isLiveStream: controller.isLiveStream,
+          trackTitle: t?.title,
+          trackArtist: t?.artist,
+          liveIcyTitle: controller.liveIcyTitle,
+          positionMs: posMs,
+          durationMs: controller.durationMs,
+          lyricsOffsetMs: controller.lyricsOffsetMs,
+          isPlaying: controller.isPlaying,
+          frameTick: _frameTick,
+          discState: _cinemaDiscState,
+          cellAspect: CliConsole.cellAspect,
+          isNoCensure: crimson,
+        );
+        for (var i = 0; i < bodyH; i++) {
+          final line = CliConsole.fitVisible(i < rows.length ? rows[i] : '', innerW);
+          lines.add('${bdr('│')}$line${bdr('│')}');
+        }
+        lines.add('${bdr('├')}${bdr('─' * innerW)}${bdr('┤')}');
       } else {
         final maxLeft = max<int>(20, w - 30);
         final leftW = (w * 0.61).round().clamp(min<int>(44, maxLeft), maxLeft);
@@ -3723,7 +4065,7 @@ class ShirokiyTui {
       ('Аудио-выход (ЦАП)', CliConsole.truncate(devDesc, max(16, w - 30))),
       ('Тема интерфейса', controller.designTheme.label),
       ('Профиль базы (БД)', controller.profile.label),
-      ('Графика обложек (G)', _coverStyle.label),
+      ('Графика обложек (G)', _coverStyleDisplayLabel(_coverStyle)),
       ('Эффект обложки (e)', _coverFx.label),
       ('Фон Zen Stage (H)', _zenBackdrop.label),
       ('Визуализатор (v)', _visualizerMode.label),
@@ -4793,7 +5135,7 @@ class ShirokiyTui {
         '  1..8       Вкладки: Волна, Поиск, Артист, Медиатека, Плейлисты, EQ, Стат, Радио',
         '  q          Фокус на Очередь: ↑/↓ • Enter игр • J/K двиг • Del уд • C очист • S сохр',
         '  a / A / N  Добавить в конец очереди (a/A) или следующим (N); A в Сценах = A-B цикл',
-        '  s / Esc    Сцена: Split -> Zen Обложка -> Cinema Текст -> Mini-Bar (авто при h<14)',
+        '  s / Esc    Сцена: Split -> Zen Обложка -> Cinema Текст -> Cinema Stage -> Mini-Bar (h<14)',
         '  G / e / H  Обложка: Sixel/Kitty/Pixel/ASCII • Эффект 3D/Halo/Holo • Фон Zen Stage',
         '  [ / ] / \\  Сдвиг синхронного текста LRCLIB (-250 / +250 / сброс 0 мс)',
         '  T / m / P  Тема (5 тем + Chameleon) • Качество (LDAC+/NoCen) • Профиль БД',

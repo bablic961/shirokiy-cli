@@ -10,7 +10,7 @@ import 'package:shirokiy_cli/src/terminal/win_console.dart';
 import 'package:shirokiy_cli/src/terminal/win_tui_input.dart';
 import 'package:shirokiy_cli/src/tui/shirokiy_tui.dart';
 
-const String kCliVersion = '2.1.0';
+const String kCliVersion = '2.2.0';
 
 Future<void> main(List<String> rawArgs) async {
   await runZonedGuarded(
@@ -78,6 +78,16 @@ Future<void> _runMain(List<String> rawArgs) async {
       'discord',
       negatable: false,
       help: 'Открыть окно «Shirokiy Terminal» для трансляции со звуком в Discord.',
+    )
+    ..addFlag(
+      'psx',
+      negatable: false,
+      help: 'Запустить сразу в режиме 3D PSX CD-плеера и полки с альбомами (F5).',
+    )
+    ..addFlag(
+      'vinyl',
+      negatable: false,
+      help: 'Запустить сразу в режиме 3D винилового проигрывателя и пластинок (F6).',
     );
 
   late ArgResults parsed;
@@ -136,9 +146,16 @@ Future<void> _runMain(List<String> rawArgs) async {
           startDiscordWindow: true,
           standaloneWindow:
               parsed['terminal'] == true || !WinTuiInput.isInteractiveTty,
+          startPsxCdMode: parsed['psx'] == true,
+          startPsxVinylMode: parsed['vinyl'] == true,
         ).run();
       } else if (parsed['repl'] != true && WinTuiInput.isInteractiveTty) {
-        await ShirokiyTui(controller, shell).run();
+        await ShirokiyTui(
+          controller,
+          shell,
+          startPsxCdMode: parsed['psx'] == true,
+          startPsxVinylMode: parsed['vinyl'] == true,
+        ).run();
       } else {
         await shell.runRepl();
       }

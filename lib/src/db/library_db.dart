@@ -23,6 +23,11 @@ class LibraryDb {
   final Uuid _uuid;
 
   Database? _db;
+  int _changeVersion = 0;
+
+  /// Monotonically incremented whenever tracks or playlists change in SQLite,
+  /// enabling live auto-sync (e.g. PSX 3D CD Shelf on album download/save).
+  int get changeVersion => _changeVersion;
 
   String resolveDbPath() {
     final override = _overrideDbPath;
@@ -210,6 +215,7 @@ class LibraryDb {
         );
       }
       db.execute('COMMIT');
+      _changeVersion++;
     } catch (_) {
       db.execute('ROLLBACK');
       rethrow;
@@ -218,6 +224,7 @@ class LibraryDb {
 
   void deleteTrack(String id) {
     db.execute('DELETE FROM tracks WHERE id = ?', [id]);
+    _changeVersion++;
   }
 
   List<Playlist> getAllPlaylists() {
@@ -270,6 +277,7 @@ class LibraryDb {
         now.millisecondsSinceEpoch,
       ],
     );
+    _changeVersion++;
     return Playlist(
       id: id,
       name: name.trim(),
@@ -285,10 +293,12 @@ class LibraryDb {
       'UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?',
       [name.trim(), DateTime.now().millisecondsSinceEpoch, id],
     );
+    _changeVersion++;
   }
 
   void deletePlaylist(String id) {
     db.execute('DELETE FROM playlists WHERE id = ?', [id]);
+    _changeVersion++;
   }
 
   List<Track> getTracksByPlaylist(String playlistId) {
@@ -319,6 +329,7 @@ class LibraryDb {
       'UPDATE playlists SET updated_at = ? WHERE id = ?',
       [now, playlistId],
     );
+    _changeVersion++;
   }
 
   void removeTrackFromPlaylist(String playlistId, String trackId) {
@@ -330,6 +341,7 @@ class LibraryDb {
       'UPDATE playlists SET updated_at = ? WHERE id = ?',
       [DateTime.now().millisecondsSinceEpoch, playlistId],
     );
+    _changeVersion++;
   }
 
   void recordPlay(Track track) {

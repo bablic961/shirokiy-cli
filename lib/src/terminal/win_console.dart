@@ -23,6 +23,8 @@ typedef _SetConsoleModeNative = Int32 Function(
   Uint32 dwMode,
 );
 typedef _SetConsoleMode = int Function(int hConsoleHandle, int dwMode);
+typedef _TimePeriodNative = Uint32 Function(Uint32 uPeriod);
+typedef _TimePeriod = int Function(int uPeriod);
 
 /// Initializes Windows `cmd.exe` and `PowerShell` terminals for UTF-8
 /// Cyrillic output and 24-bit TrueColor ANSI escape sequences, and exposes
@@ -32,6 +34,32 @@ class CliConsole {
 
   static bool _initialized = false;
   static bool _ansiEnabled = true;
+  static bool _highResTimerActive = false;
+  static _TimePeriod? _timeEndPeriod;
+
+  /// Requests 1ms Windows multimedia timer resolution (`timeBeginPeriod(1)`)
+  /// so `Future.delayed` wakes accurately at 16.6ms (60 FPS) instead of Windows'
+  /// default 15.625ms tick granularity (which caps frame rates to ~42-50 FPS!).
+  static void enableHighResTimer() {
+    if (!Platform.isWindows || _highResTimerActive) return;
+    try {
+      final winmm = DynamicLibrary.open('winmm.dll');
+      final begin = winmm.lookupFunction<_TimePeriodNative, _TimePeriod>('timeBeginPeriod');
+      _timeEndPeriod = winmm.lookupFunction<_TimePeriodNative, _TimePeriod>('timeEndPeriod');
+      if (begin(1) == 0) {
+        _highResTimerActive = true;
+      }
+    } catch (_) {}
+  }
+
+  /// Releases the 1ms Windows timer request cleanly on exit.
+  static void disableHighResTimer() {
+    if (!Platform.isWindows || !_highResTimerActive) return;
+    try {
+      _timeEndPeriod?.call(1);
+    } catch (_) {}
+    _highResTimerActive = false;
+  }
 
   static const int _stdOutputHandle = -11;
   static const int _enableVirtualTerminalProcessing = 0x0004;
@@ -79,12 +107,61 @@ class CliConsole {
 
   static bool get ansi => _ansiEnabled;
 
-  static int cellPixelWidth =
-      Platform.environment.containsKey('WT_SESSION') ? 10 : 8;
-  static int cellPixelHeight =
-      Platform.environment.containsKey('WT_SESSION') ? 20 : 16;
+  static bool cellPixelSizeProbed = false;
+  static int cellPixelWidth = 8;
+  static int cellPixelHeight = 16;
   static double get cellAspect =>
       (cellPixelHeight / max(1, cellPixelWidth)).clamp(1.4, 2.8);
+
+  /// Optional test overrides for terminal graphics protocol capabilities.
+  static bool? debugKittyGraphicsOverride;
+  static bool? debugSixelGraphicsOverride;
+
+  /// True ONLY when running inside a terminal that natively renders Kitty
+  /// Graphics Protocol APC sequences (`\x1B_G...`), e.g. Kitty, Ghostty, WezTerm.
+  /// Windows Terminal does NOT support Kitty APC (it silently ignores it!).
+  static bool get supportsKittyGraphics {
+    if (debugKittyGraphicsOverride != null) return debugKittyGraphicsOverride!;
+    final env = Platform.environment;
+    final termProg = (env['TERM_PROGRAM'] ?? '').toLowerCase();
+    final term = (env['TERM'] ?? '').toLowerCase();
+    return env.containsKey('KITTY_WINDOW_ID') ||
+        env.containsKey('GHOSTTY_RESOURCES_DIR') ||
+        env.containsKey('WEZTERM_EXECUTABLE') ||
+        env.containsKey('WEZTERM_PANE') ||
+        termProg == 'ghostty' ||
+        termProg == 'wezterm' ||
+        termProg == 'kitty' ||
+        term.contains('kitty') ||
+        term.contains('ghostty');
+  }
+
+  /// True when running inside a Sixel-capable terminal (Windows Terminal,
+  /// Mintty, Foot, WezTerm, Contour, mlterm, etc.), or headless test runners.
+  static bool get supportsSixelGraphics {
+    if (debugSixelGraphicsOverride != null) return debugSixelGraphicsOverride!;
+    final env = Platform.environment;
+    final termProg = (env['TERM_PROGRAM'] ?? '').toLowerCase();
+    final term = (env['TERM'] ?? '').toLowerCase();
+    if (env.containsKey('WT_SESSION') ||
+        env.containsKey('WEZTERM_EXECUTABLE') ||
+        env.containsKey('WEZTERM_PANE') ||
+        termProg.contains('mintty') ||
+        termProg.contains('wezterm') ||
+        termProg.contains('foot') ||
+        termProg.contains('contour') ||
+        term.contains('sixel') ||
+        term.contains('mlterm') ||
+        term.contains('foot')) {
+      return true;
+    }
+    try {
+      if (!stdout.hasTerminal) return true;
+    } catch (_) {
+      return true;
+    }
+    return false;
+  }
 
   static int get width {
     try {
@@ -204,15 +281,133 @@ class CliConsole {
     };
   }
 
+  static final RegExp _csiRegex = RegExp(r'\x1B\[[0-9;?]*[A-Za-z]');
+
+  static int runeDisplayWidth(int rune) {
+    if (rune < 0x20 || (rune >= 0x7F && rune <= 0x9F)) return 0;
+
+    // Combining marks, zero-width joiners, and variation selectors.
+    if ((rune >= 0x0300 && rune <= 0x036F) ||
+        (rune >= 0x0483 && rune <= 0x0489) ||
+        (rune >= 0x0591 && rune <= 0x05BD) ||
+        rune == 0x05BF ||
+        rune == 0x05C1 ||
+        rune == 0x05C2 ||
+        rune == 0x05C4 ||
+        rune == 0x05C5 ||
+        rune == 0x05C7 ||
+        (rune >= 0x0610 && rune <= 0x061A) ||
+        (rune >= 0x064B && rune <= 0x065F) ||
+        rune == 0x0670 ||
+        (rune >= 0x06D6 && rune <= 0x06DC) ||
+        (rune >= 0x06DF && rune <= 0x06E4) ||
+        rune == 0x06E7 ||
+        rune == 0x06E8 ||
+        (rune >= 0x06EA && rune <= 0x06ED) ||
+        (rune >= 0x1AB0 && rune <= 0x1AFF) ||
+        (rune >= 0x1DC0 && rune <= 0x1DFF) ||
+        (rune >= 0x200B && rune <= 0x200F) ||
+        (rune >= 0x202A && rune <= 0x202E) ||
+        (rune >= 0x2060 && rune <= 0x206F) ||
+        (rune >= 0x20D0 && rune <= 0x20FF) ||
+        (rune >= 0xFE00 && rune <= 0xFE0F) ||
+        (rune >= 0xFE20 && rune <= 0xFE2F) ||
+        rune == 0xFEFF ||
+        (rune >= 0xE0100 && rune <= 0xE01EF)) {
+      return 0;
+    }
+
+    // East Asian Wide / CJK / Fullwidth / Emoji.
+    if ((rune >= 0x1100 && rune <= 0x115F) ||
+        rune == 0x231A ||
+        rune == 0x231B ||
+        rune == 0x2329 ||
+        rune == 0x232A ||
+        (rune >= 0x23E9 && rune <= 0x23EC) ||
+        rune == 0x23F0 ||
+        rune == 0x23F3 ||
+        rune == 0x25FD ||
+        rune == 0x25FE ||
+        rune == 0x2614 ||
+        rune == 0x2615 ||
+        (rune >= 0x2648 && rune <= 0x2653) ||
+        rune == 0x267F ||
+        rune == 0x2693 ||
+        rune == 0x26A1 ||
+        rune == 0x26AA ||
+        rune == 0x26AB ||
+        rune == 0x26BD ||
+        rune == 0x26BE ||
+        rune == 0x26C4 ||
+        rune == 0x26C5 ||
+        rune == 0x26CE ||
+        rune == 0x26D4 ||
+        rune == 0x26EA ||
+        rune == 0x26F2 ||
+        rune == 0x26F3 ||
+        rune == 0x26F5 ||
+        rune == 0x26FA ||
+        rune == 0x26FD ||
+        rune == 0x2705 ||
+        rune == 0x270A ||
+        rune == 0x270B ||
+        rune == 0x2728 ||
+        rune == 0x274C ||
+        rune == 0x274E ||
+        (rune >= 0x2753 && rune <= 0x2755) ||
+        rune == 0x2757 ||
+        (rune >= 0x2795 && rune <= 0x2797) ||
+        rune == 0x27B0 ||
+        rune == 0x27BF ||
+        rune == 0x2B1B ||
+        rune == 0x2B1C ||
+        rune == 0x2B50 ||
+        rune == 0x2B55 ||
+        (rune >= 0x2E80 && rune <= 0x303E) ||
+        (rune >= 0x3040 && rune <= 0x3247) ||
+        (rune >= 0x3250 && rune <= 0x4DBF) ||
+        (rune >= 0x4E00 && rune <= 0xA4CF) ||
+        (rune >= 0xA960 && rune <= 0xA97F) ||
+        (rune >= 0xAC00 && rune <= 0xD7A3) ||
+        (rune >= 0xF900 && rune <= 0xFAFF) ||
+        (rune >= 0xFE10 && rune <= 0xFE19) ||
+        (rune >= 0xFE30 && rune <= 0xFE6F) ||
+        (rune >= 0xFF01 && rune <= 0xFF60) ||
+        (rune >= 0xFFE0 && rune <= 0xFFE6) ||
+        (rune >= 0x1B000 && rune <= 0x1B2FF) ||
+        rune == 0x1F004 ||
+        rune == 0x1F0CF ||
+        rune == 0x1F18E ||
+        (rune >= 0x1F191 && rune <= 0x1F19A) ||
+        (rune >= 0x1F200 && rune <= 0x1F2FF) ||
+        (rune >= 0x1F300 && rune <= 0x1F64F) ||
+        (rune >= 0x1F680 && rune <= 0x1F6FF) ||
+        (rune >= 0x1F900 && rune <= 0x1FAFF) ||
+        (rune >= 0x20000 && rune <= 0x2FFFD) ||
+        (rune >= 0x30000 && rune <= 0x3FFFD)) {
+      return 2;
+    }
+
+    return 1;
+  }
+
+  static int displayWidth(String s) {
+    if (s.isEmpty) return 0;
+    final stripped = s.contains('\x1B') ? s.replaceAll(_csiRegex, '') : s;
+    var total = 0;
+    for (final rune in stripped.runes) {
+      total += runeDisplayWidth(rune);
+    }
+    return total;
+  }
+
   static String padRightVisible(String s, int targetWidth) {
     final len = visibleLength(s);
     if (len >= targetWidth) return s;
     return '$s${' ' * (targetWidth - len)}';
   }
 
-  static int visibleLength(String s) {
-    return s.replaceAll(RegExp(r'\x1B\[[0-9;?]*[A-Za-z]'), '').length;
-  }
+  static int visibleLength(String s) => displayWidth(s);
 
   static String truncate(String s, int maxLen) {
     if (maxLen <= 1 || s.length <= maxLen) return s;
@@ -910,26 +1105,54 @@ class CliConsole {
 
   static String truncateVisible(String s, int maxVisible) {
     if (maxVisible <= 0) return '';
-    if (maxVisible == 1) return s.isNotEmpty ? '…' : '';
+    if (displayWidth(s) <= maxVisible) return s;
+    if (maxVisible == 1) return '…';
+    final limit = maxVisible - 1;
     final buf = StringBuffer();
     var vis = 0;
     var i = 0;
-    final ansiRe = RegExp(r'\x1B\[[0-9;?]*[A-Za-z]');
+    var hasAnsi = false;
     while (i < s.length) {
-      final m = ansiRe.matchAsPrefix(s, i);
+      final m = _csiRegex.matchAsPrefix(s, i);
       if (m != null) {
         buf.write(m.group(0));
+        hasAnsi = true;
         i = m.end;
         continue;
       }
-      if (vis >= maxVisible - 1) {
+      final cu = s.codeUnitAt(i);
+      int rune;
+      int charLen;
+      if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < s.length) {
+        final nextCu = s.codeUnitAt(i + 1);
+        if (nextCu >= 0xDC00 && nextCu <= 0xDFFF) {
+          rune = 0x10000 + ((cu - 0xD800) << 10) + (nextCu - 0xDC00);
+          charLen = 2;
+        } else {
+          rune = cu;
+          charLen = 1;
+        }
+      } else {
+        rune = cu;
+        charLen = 1;
+      }
+
+      final w = runeDisplayWidth(rune);
+      if (w == 0) {
+        buf.write(s.substring(i, i + charLen));
+        i += charLen;
+        continue;
+      }
+      if (vis + w > limit) {
         buf.write('…');
-        if (_ansiEnabled) buf.write('\x1B[0m');
+        if (_ansiEnabled && (hasAnsi || s.contains('\x1B['))) {
+          buf.write('\x1B[0m');
+        }
         break;
       }
-      buf.write(s[i]);
-      vis++;
-      i++;
+      buf.write(s.substring(i, i + charLen));
+      vis += w;
+      i += charLen;
     }
     return buf.toString();
   }

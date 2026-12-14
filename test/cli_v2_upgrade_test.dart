@@ -1015,7 +1015,7 @@ void main() {
         ]);
 
         final verJson = results[0];
-        expect(verJson['version'], '2.1.0');
+        expect(verJson['version'], '2.2.0');
 
         final statsJson = results[1];
         expect(statsJson['totalPlays'], 1);

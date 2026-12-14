@@ -236,6 +236,9 @@ class TerminalCoverCache {
   int _activeDecodes = 0;
   bool _disposed = false;
 
+  /// True while any artwork download/ffmpeg decode is queued or in-flight.
+  bool get hasActiveWork => _inFlight.isNotEmpty || _queue.isNotEmpty;
+
   CoverBitmap? getBaseCached(String? source) {
     final src = source?.trim() ?? '';
     if (src.isEmpty) return null;
@@ -513,6 +516,22 @@ class TerminalCoverCache {
   }
 }
 
+class CoverAdaptivePalette {
+  const CoverAdaptivePalette({
+    required this.primary,
+    required this.secondary,
+    required this.glow,
+    required this.highlight,
+    required this.muted,
+  });
+
+  final (int, int, int) primary;
+  final (int, int, int) secondary;
+  final (int, int, int) glow;
+  final (int, int, int) highlight;
+  final (int, int, int) muted;
+}
+
 /// Renders TrueColor & HD Sixel/Kitty cover art stages (`Pixel HD ▀`,
 /// `HD Sixel`, `HD Kitty`, `Neon Braille ⣿`, `Color ASCII`) with Shirokiy's
 /// `Audio Halo`, `3D Ось`, `Holo Glass`, `Prism Assemble`, mini cover cards,
@@ -635,6 +654,294 @@ class TerminalCoverRenderer {
       bb = (bb + (252 - bb) * lift).round().clamp(0, 255);
     }
     return (rr, gg, bb);
+  }
+
+  /// Extracts a multi-stop cover-derived palette for Cinema Stage (dominant
+  /// primary, distinct harmonic secondary, saturated radial glow, crisp
+  /// high-contrast karaoke highlight, and subtle context muted tint).
+  static CoverAdaptivePalette extractAdaptivePalette(
+    CoverBitmap? bmp, {
+    CliPalette? fallback,
+  }) {
+    final fb = fallback ?? CliPalette.liquidGlass;
+    if (bmp == null || bmp.width <= 0 || bmp.height <= 0 || bmp.rgb.length < 3) {
+      final p = (fb.pr, fb.pg, fb.pb);
+      final s = (fb.sr, fb.sg, fb.sb);
+      final g = _boostRgbVibrance((fb.ar, fb.ag, fb.ab), minSat: 0.65, targetL: 0.56);
+      final hi = _liftForHighlight(p);
+      final mu = _tintMuted(p);
+      return CoverAdaptivePalette(
+        primary: p,
+        secondary: s,
+        glow: g,
+        highlight: hi,
+        muted: mu,
+      );
+    }
+
+    const bins = 24;
+    final binW = List<double>.filled(bins, 0.0);
+    final binR = List<double>.filled(bins, 0.0);
+    final binG = List<double>.filled(bins, 0.0);
+    final binB = List<double>.filled(bins, 0.0);
+
+    final stepX = max(1, bmp.width ~/ 48);
+    final stepY = max(1, bmp.height ~/ 48);
+
+    for (var y = 0; y < bmp.height; y += stepY) {
+      for (var x = 0; x < bmp.width; x += stepX) {
+        final px = bmp.sample(x, y);
+        final r = px.r;
+        final g = px.g;
+        final b = px.b;
+        final maxC = max(r, max(g, b));
+        final minC = min(r, min(g, b));
+        final delta = maxC - minC;
+        if (maxC < 24 || delta == 0) continue;
+
+        final sat = delta / maxC;
+        final luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        if (sat < 0.14 || luma < 0.08 || luma > 0.96) continue;
+
+        double hue;
+        if (maxC == r) {
+          hue = 60.0 * (((g - b) / delta) % 6.0);
+        } else if (maxC == g) {
+          hue = 60.0 * (((b - r) / delta) + 2.0);
+        } else {
+          hue = 60.0 * (((r - g) / delta) + 4.0);
+        }
+        if (hue < 0) hue += 360.0;
+
+        final bin = (hue / 15.0).floor().clamp(0, bins - 1);
+        final lumScore = (1.0 - (luma - 0.54).abs() * 1.45).clamp(0.12, 1.0);
+        final w = pow(sat, 1.6) * lumScore;
+
+        binW[bin] += w;
+        binR[bin] += r * w;
+        binG[bin] += g * w;
+        binB[bin] += b * w;
+      }
+    }
+
+    var bestBin = -1;
+    var bestWeight = 0.2;
+    for (var i = 0; i < bins; i++) {
+      if (binW[i] > bestWeight) {
+        bestWeight = binW[i];
+        bestBin = i;
+      }
+    }
+
+    if (bestBin < 0) {
+      // Grayscale or very dark cover: crisp neutral silver/slate aesthetic
+      // subtly influenced by cover average brightness and fallback palette.
+      final avg = (bmp.avgR + bmp.avgG + bmp.avgB) / 3.0;
+      final shift = ((avg - 128.0) * 0.12).round();
+      final primary = fallback != null
+          ? (
+              ((172 + shift) * 0.65 + fb.pr * 0.35).round().clamp(120, 225),
+              ((192 + shift) * 0.65 + fb.pg * 0.35).round().clamp(135, 232),
+              ((218 + shift) * 0.65 + fb.pb * 0.35).round().clamp(160, 245),
+            )
+          : (
+              (176 + shift).clamp(132, 220),
+              (194 + shift).clamp(148, 230),
+              (216 + shift).clamp(170, 244),
+            );
+      final secondary = fallback != null
+          ? (
+              ((132 + shift) * 0.6 + fb.sr * 0.4).round().clamp(100, 210),
+              ((152 + shift) * 0.6 + fb.sg * 0.4).round().clamp(115, 220),
+              ((188 + shift) * 0.6 + fb.sb * 0.4).round().clamp(140, 235),
+            )
+          : (132, 154, 194);
+      final glow = _boostRgbVibrance(primary, minSat: 0.38, targetL: 0.56);
+      final highlight = _liftForHighlight(primary);
+      final muted = _tintMuted(primary);
+      return CoverAdaptivePalette(
+        primary: primary,
+        secondary: secondary,
+        glow: glow,
+        highlight: highlight,
+        muted: muted,
+      );
+    }
+
+    (int, int, int) binAverage(int centerBin) {
+      final prevBin = (centerBin - 1 + bins) % bins;
+      final nextBin = (centerBin + 1) % bins;
+      var totalW = binW[centerBin];
+      var sumR = binR[centerBin];
+      var sumG = binG[centerBin];
+      var sumB = binB[centerBin];
+      for (final nb in [prevBin, nextBin]) {
+        if (binW[nb] > 0.0) {
+          const nbFactor = 0.35;
+          totalW += binW[nb] * nbFactor;
+          sumR += binR[nb] * nbFactor;
+          sumG += binG[nb] * nbFactor;
+          sumB += binB[nb] * nbFactor;
+        }
+      }
+      if (totalW <= 1e-6) return (fb.pr, fb.pg, fb.pb);
+      return (
+        (sumR / totalW).round().clamp(0, 255),
+        (sumG / totalW).round().clamp(0, 255),
+        (sumB / totalW).round().clamp(0, 255),
+      );
+    }
+
+    final primaryRaw = binAverage(bestBin);
+    final primary = _ensureReadableDarkBg(primaryRaw, minLuma: 128.0);
+
+    var secBin = -1;
+    var secScore = bestWeight * 0.12;
+    for (var i = 0; i < bins; i++) {
+      final dist = min((i - bestBin).abs(), bins - (i - bestBin).abs());
+      if (dist < 3) continue;
+      final score = binW[i] * (0.72 + 0.28 * min(dist, 8) / 8.0);
+      if (score > secScore) {
+        secScore = score;
+        secBin = i;
+      }
+    }
+
+    (int, int, int) secondary;
+    if (secBin >= 0) {
+      secondary = _ensureReadableDarkBg(binAverage(secBin), minLuma: 118.0);
+    } else {
+      final (ph, ps, pl) = _rgbToHslTuple(primary.$1, primary.$2, primary.$3);
+      secondary = _ensureReadableDarkBg(
+        _hslToRgbTuple((ph + 58.0) % 360.0, max(0.55, ps), pl.clamp(0.52, 0.72)),
+        minLuma: 118.0,
+      );
+    }
+    final distRgb = (primary.$1 - secondary.$1).abs() +
+        (primary.$2 - secondary.$2).abs() +
+        (primary.$3 - secondary.$3).abs();
+    if (distRgb < 45) {
+      final (ph, ps, pl) = _rgbToHslTuple(primary.$1, primary.$2, primary.$3);
+      secondary = _ensureReadableDarkBg(
+        _hslToRgbTuple((ph + 72.0) % 360.0, max(0.58, ps), pl.clamp(0.54, 0.72)),
+        minLuma: 118.0,
+      );
+    }
+
+    final glow = _boostRgbVibrance(primaryRaw, minSat: 0.72, targetL: 0.56);
+    final highlight = _liftForHighlight(primary);
+    final muted = _tintMuted(primary);
+
+    return CoverAdaptivePalette(
+      primary: primary,
+      secondary: secondary,
+      glow: glow,
+      highlight: highlight,
+      muted: muted,
+    );
+  }
+
+  static (int, int, int) _ensureReadableDarkBg(
+    (int, int, int) rgb, {
+    required double minLuma,
+  }) {
+    var (r, g, b) = rgb;
+    final maxOut = max(r, max(g, b));
+    if (maxOut > 0 && maxOut < 145) {
+      final scale = 165.0 / maxOut;
+      r = (r * scale).round().clamp(0, 255);
+      g = (g * scale).round().clamp(0, 255);
+      b = (b * scale).round().clamp(0, 255);
+    }
+    final luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (luma < minLuma) {
+      final lift = ((minLuma - luma) / max(1.0, 242.0 - luma)).clamp(0.0, 0.72);
+      r = (r + (242 - r) * lift).round().clamp(0, 255);
+      g = (g + (245 - g) * lift).round().clamp(0, 255);
+      b = (b + (252 - b) * lift).round().clamp(0, 255);
+    }
+    return (r, g, b);
+  }
+
+  static (int, int, int) _boostRgbVibrance(
+    (int, int, int) rgb, {
+    required double minSat,
+    required double targetL,
+  }) {
+    final (h, s, l) = _rgbToHslTuple(rgb.$1, rgb.$2, rgb.$3);
+    return _hslToRgbTuple(
+      h,
+      max(s, minSat).clamp(0.0, 0.96),
+      ((l * 0.35 + targetL * 0.65)).clamp(0.46, 0.68),
+    );
+  }
+
+  static (int, int, int) _liftForHighlight((int, int, int) primary) {
+    var r = (primary.$1 * 0.42 + 248 * 0.58).round().clamp(0, 255);
+    var g = (primary.$2 * 0.42 + 250 * 0.58).round().clamp(0, 255);
+    var b = (primary.$3 * 0.42 + 255 * 0.58).round().clamp(0, 255);
+    final luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (luma < 208.0) {
+      final t = ((208.0 - luma) / max(1.0, 255.0 - luma)).clamp(0.0, 0.8);
+      r = (r + (255 - r) * t).round().clamp(0, 255);
+      g = (g + (255 - g) * t).round().clamp(0, 255);
+      b = (b + (255 - b) * t).round().clamp(0, 255);
+    }
+    return (r, g, b);
+  }
+
+  static (int, int, int) _tintMuted((int, int, int) primary) {
+    return (
+      (primary.$1 * 0.24 + 94 * 0.76).round().clamp(72, 155),
+      (primary.$2 * 0.24 + 102 * 0.76).round().clamp(78, 162),
+      (primary.$3 * 0.24 + 122 * 0.76).round().clamp(90, 180),
+    );
+  }
+
+  static (double, double, double) _rgbToHslTuple(int r, int g, int b) {
+    final rf = r / 255.0;
+    final gf = g / 255.0;
+    final bf = b / 255.0;
+    final maxC = max(rf, max(gf, bf));
+    final minC = min(rf, min(gf, bf));
+    final l = (maxC + minC) * 0.5;
+    final delta = maxC - minC;
+    if (delta < 1e-6) return (0.0, 0.0, l);
+    final s = l > 0.5 ? delta / (2.0 - maxC - minC) : delta / (maxC + minC);
+    double h;
+    if (maxC == rf) {
+      h = ((gf - bf) / delta + (gf < bf ? 6.0 : 0.0)) * 60.0;
+    } else if (maxC == gf) {
+      h = ((bf - rf) / delta + 2.0) * 60.0;
+    } else {
+      h = ((rf - gf) / delta + 4.0) * 60.0;
+    }
+    return (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+  }
+
+  static (int, int, int) _hslToRgbTuple(double hDeg, double s, double l) {
+    final h = ((hDeg % 360.0) + 360.0) % 360.0 / 360.0;
+    if (s <= 1e-6) {
+      final v = (l * 255.0).round().clamp(0, 255);
+      return (v, v, v);
+    }
+    double hue2rgb(double p, double q, double t) {
+      var tt = t;
+      if (tt < 0.0) tt += 1.0;
+      if (tt > 1.0) tt -= 1.0;
+      if (tt < 1.0 / 6.0) return p + (q - p) * 6.0 * tt;
+      if (tt < 1.0 / 2.0) return q;
+      if (tt < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - tt) * 6.0;
+      return p;
+    }
+
+    final q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+    final p = 2.0 * l - q;
+    return (
+      (hue2rgb(p, q, h + 1.0 / 3.0) * 255.0).round().clamp(0, 255),
+      (hue2rgb(p, q, h) * 255.0).round().clamp(0, 255),
+      (hue2rgb(p, q, h - 1.0 / 3.0) * 255.0).round().clamp(0, 255),
+    );
   }
 
   String _lastSeed = '';
@@ -877,21 +1184,28 @@ class TerminalCoverRenderer {
   }
 
   /// Pure-Dart chunked Kitty Graphics Protocol RGB24 encoder.
+  /// Supports optional zlib compression (`o=z`) + in-place image ID (`i=`)
+  /// for flicker-free 60 FPS updates on Kitty, Ghostty, and WezTerm.
   static String encodeKittyRgb(
     CoverBitmap bmp, {
     required int cols,
     required int rows,
+    bool compress = false,
+    int? imageId,
   }) {
-    final b64 = base64Encode(bmp.rgb);
+    final payloadBytes = compress ? zlib.encode(bmp.rgb) : bmp.rgb;
+    final b64 = base64Encode(payloadBytes);
     final sb = StringBuffer();
     const chunkSize = 4096;
+    final extraFlags =
+        '${imageId != null ? ',i=$imageId' : ''}${compress ? ',o=z' : ''}';
     for (var i = 0; i < b64.length; i += chunkSize) {
       final end = min(b64.length, i + chunkSize);
       final more = end < b64.length ? 1 : 0;
       final chunk = b64.substring(i, end);
       if (i == 0) {
         sb.write(
-          '\x1B_Ga=T,f=24,s=${bmp.width},v=${bmp.height},c=$cols,r=$rows,q=2,m=$more;$chunk\x1B\\',
+          '\x1B_Ga=T,f=24,s=${bmp.width},v=${bmp.height},c=$cols,r=$rows,q=2$extraFlags,m=$more;$chunk\x1B\\',
         );
       } else {
         sb.write('\x1B_Gm=$more;$chunk\x1B\\');
@@ -960,35 +1274,48 @@ class TerminalCoverRenderer {
     List<String> inner;
     String? overlay;
 
-    if (style.isGraphicsProtocol && CliConsole.ansi) {
+    // Resolve unsupported graphics protocols cleanly so HD Kitty NEVER renders
+    // a blank black box on Windows Terminal, VS Code, or legacy conhost!
+    var effectiveStyle = style;
+    if (effectiveStyle == CoverRenderStyle.hdKitty &&
+        !CliConsole.supportsKittyGraphics) {
+      effectiveStyle = CliConsole.supportsSixelGraphics
+          ? CoverRenderStyle.hdSixel
+          : CoverRenderStyle.pixelHd;
+    } else if (effectiveStyle == CoverRenderStyle.hdSixel &&
+        !CliConsole.supportsSixelGraphics) {
+      effectiveStyle = CoverRenderStyle.pixelHd;
+    }
+
+    if (effectiveStyle.isGraphicsProtocol && CliConsole.ansi) {
       inner = [for (var r = 0; r < innerRows; r++) ' ' * innerCols];
       final cellW = CliConsole.cellPixelWidth;
       final cellH = CliConsole.cellPixelHeight;
       final rawSide = min(innerCols * cellW, innerRows * cellH);
       final sixelSide = ((rawSide ~/ 6) * 6).clamp(48, 480);
-      final pxW = style == CoverRenderStyle.hdSixel
+      final pxW = effectiveStyle == CoverRenderStyle.hdSixel
           ? sixelSide
           : (innerCols * cellW).clamp(48, 480);
-      final pxH = style == CoverRenderStyle.hdSixel
+      final pxH = effectiveStyle == CoverRenderStyle.hdSixel
           ? sixelSide
           : (innerRows * cellH).clamp(48, 480);
-      final usedCols = style == CoverRenderStyle.hdSixel
+      final usedCols = effectiveStyle == CoverRenderStyle.hdSixel
           ? (pxW / cellW).ceil().clamp(1, innerCols)
           : innerCols;
-      final usedRows = style == CoverRenderStyle.hdSixel
+      final usedRows = effectiveStyle == CoverRenderStyle.hdSixel
           ? (pxH / cellH).ceil().clamp(1, innerRows)
           : innerRows;
-      final padCols = style == CoverRenderStyle.hdSixel
+      final padCols = effectiveStyle == CoverRenderStyle.hdSixel
           ? max(0, (innerCols - usedCols) ~/ 2)
           : 0;
-      final padRows = style == CoverRenderStyle.hdSixel
+      final padRows = effectiveStyle == CoverRenderStyle.hdSixel
           ? max(0, (innerRows - usedRows) ~/ 2)
           : 0;
 
       final targetRow = (framed ? overlayRow + 1 : overlayRow) + padRows;
       final targetCol = (framed ? overlayCol + 1 : overlayCol) + padCols;
 
-      if (style == CoverRenderStyle.hdSixel) {
+      if (effectiveStyle == CoverRenderStyle.hdSixel) {
         final animStep =
             (fx == CoverMotionFx.slab3d || fx == CoverMotionFx.holoGlass)
                 ? (frameTick ~/ 2)
@@ -1045,15 +1372,21 @@ class TerminalCoverRenderer {
             isNoCensure,
           );
         }
-        final encoded = encodeKittyRgb(hdBmp, cols: innerCols, rows: innerRows);
+        final encoded = encodeKittyRgb(
+          hdBmp,
+          cols: innerCols,
+          rows: innerRows,
+          compress: true,
+          imageId: 41,
+        );
         overlay = '\x1B[$targetRow;${targetCol}H$encoded';
       }
     } else {
       final effectiveBmp = fx == CoverMotionFx.slab3d
           ? projectSlab3d(
               src: bitmap,
-              outW: style == CoverRenderStyle.neonBraille ? innerCols * 2 : innerCols,
-              outH: style == CoverRenderStyle.neonBraille ? innerRows * 4 : innerRows * 2,
+              outW: effectiveStyle == CoverRenderStyle.neonBraille ? innerCols * 2 : innerCols,
+              outH: effectiveStyle == CoverRenderStyle.neonBraille ? innerRows * 4 : innerRows * 2,
               frameTick: frameTick,
               energy: energy.clamp(0.0, 1.0),
               pal: pal,
@@ -1063,7 +1396,7 @@ class TerminalCoverRenderer {
       final effectiveFx = fx == CoverMotionFx.slab3d ? CoverMotionFx.cleanStudio : fx;
       inner = _renderInner(
         bitmap: effectiveBmp,
-        style: style.isGraphicsProtocol ? CoverRenderStyle.pixelHd : style,
+        style: effectiveStyle.isGraphicsProtocol ? CoverRenderStyle.pixelHd : effectiveStyle,
         fx: effectiveFx,
         pal: pal,
         cols: innerCols,

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import '../audio/audio_spectrum_service.dart';
 import '../audio/equalizer_presets.dart';
 import '../audio/mpv_ffi_engine.dart';
 import '../core/models.dart';
@@ -24,6 +25,8 @@ class PlayerController {
     String? overrideDbPath,
     String? overrideNowPlayingDir,
     MpvFfiEngine? engine,
+    LyricsService? lyricsService,
+    AudioSpectrumSource? spectrumService,
   })  : _profile = initialProfile,
         _overrideDbPath = overrideDbPath,
         _nowPlayingWriteAllowed =
@@ -37,7 +40,8 @@ class PlayerController {
       yandexTokenProvider: () => yandexToken,
       vkTokenProvider: () => vkToken,
     );
-    _lyricsService = LyricsService();
+    _lyricsService = lyricsService ?? LyricsService();
+    _spectrumService = spectrumService ?? AudioSpectrumService();
     _waveService = WaveService(db: _db);
     _downloadService = DownloadService(
       db: _db,
@@ -59,10 +63,12 @@ class PlayerController {
   late final CdLdacResolver _cdResolver;
   late final CatalogService _catalog;
   late final LyricsService _lyricsService;
+  late final AudioSpectrumSource _spectrumService;
   MpvFfiEngine? _engine;
   Timer? _tickTimer;
   Timer? _prefetchTimer;
   bool _disposed = false;
+  String? _lastResolvedStreamUrl;
 
   // Settings
   AudioQualityMode qualityMode = AudioQualityMode.ldac;
@@ -144,6 +150,8 @@ class PlayerController {
   CdLdacResolver get cdResolver => _cdResolver;
   WaveService get waveService => _waveService;
   LyricsService get lyricsService => _lyricsService;
+  AudioSpectrumSource get spectrumService => _spectrumService;
+  String? get lastResolvedStreamUrl => _lastResolvedStreamUrl;
   DownloadService get downloadService => _downloadService;
   NowPlayingExporter get nowPlayingExporter => _nowPlayingExporter;
   bool get isLiveStream => currentTrack?.isStreamUrl ?? false;
@@ -1064,6 +1072,7 @@ class PlayerController {
     liveBitrateKbps = null;
     lastError = null;
     currentStreamLabel = null;
+    _lastResolvedStreamUrl = null;
     liveIcyTitle = null;
     _recordedCurrentPlay = false;
     _crossfadingOut = false;
@@ -1084,6 +1093,7 @@ class PlayerController {
       // Live internet radio streams (http:// / https://)
       if (track.isStreamUrl) {
         if (gen != _playGen || _disposed) return;
+        _lastResolvedStreamUrl = track.filePath;
         eng.open(track.filePath, autoPlay: autoPlay);
         currentStreamLabel = 'LIVE • ${track.album ?? "Радио"}';
         _onTrackLoaded(
@@ -1109,6 +1119,7 @@ class PlayerController {
           throw StateError('Локальный файл не найден: ${track.filePath}');
         }
         if (gen != _playGen || _disposed) return;
+        _lastResolvedStreamUrl = track.filePath;
         eng.open(track.filePath, autoPlay: autoPlay);
         currentStreamLabel =
             track.isCdLdac ? 'Офлайн CD (LDAC) ${track.bitrateKbps ?? 990} kbps' : 'Офлайн ${track.bitrateKbps ?? 320} kbps';
@@ -1137,6 +1148,7 @@ class PlayerController {
 
       queue[idx] = track.copyWith(bitrateKbps: resolved.bitrateKbps);
       currentStreamLabel = resolved.displayLabel;
+      _lastResolvedStreamUrl = resolved.url;
       try {
         eng.open(resolved.url, autoPlay: autoPlay);
       } catch (_) {
@@ -1181,6 +1193,11 @@ class PlayerController {
     }
     saveSession();
     _exportNowPlayingNow(force: true);
+    _spectrumService.onTrackLoaded(
+      trackKey: '${track.id}|${track.artist}|${track.title}',
+      localOrStreamSource: _lastResolvedStreamUrl ?? track.filePath,
+      isStream: track.isStreamUrl,
+    );
     if (!track.isStreamUrl) {
       _scheduleNextTrackPrefetch(gen);
     }
@@ -1521,6 +1538,7 @@ class PlayerController {
     _prefetchTimer?.cancel();
     _clearNowPlaying();
     _engine?.dispose();
+    _spectrumService.dispose();
     _cdResolver.dispose();
     _catalog.dispose();
     _waveService.dispose();

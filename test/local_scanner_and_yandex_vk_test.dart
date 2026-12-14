@@ -98,7 +98,14 @@ void main() {
         cd.dispose();
       } finally {
         db.close();
-        await tmp.delete(recursive: true);
+        try {
+          await tmp.delete(recursive: true);
+        } catch (_) {
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          try {
+            await tmp.delete(recursive: true);
+          } catch (_) {}
+        }
       }
     });
   });

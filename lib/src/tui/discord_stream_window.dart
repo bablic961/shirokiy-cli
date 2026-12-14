@@ -415,6 +415,7 @@ const int _maxInputEvents = 32;
 const int _defaultFgRgb = 0x00D8E0F0;
 const int _defaultBgRgb = 0x000C101A;
 const int _boldFlag = 0x01000000;
+const int _underlineFlag = 0x02000000;
 
 const int _padX = 4;
 const int _padY = 4;
@@ -612,6 +613,7 @@ class DiscordStreamWindow {
       var fg = _defaultFgRgb;
       var bg = _defaultBgRgb;
       var bold = false;
+      var underline = false;
       var i = 0;
       final len = line.length;
 
@@ -637,6 +639,7 @@ class DiscordStreamWindow {
               fg = _defaultFgRgb;
               bg = _defaultBgRgb;
               bold = false;
+              underline = false;
             } else {
               final parts = paramStr.split(';');
               var p = 0;
@@ -646,10 +649,15 @@ class DiscordStreamWindow {
                   fg = _defaultFgRgb;
                   bg = _defaultBgRgb;
                   bold = false;
+                  underline = false;
                 } else if (v == 1) {
                   bold = true;
+                } else if (v == 4) {
+                  underline = true;
                 } else if (v == 22) {
                   bold = false;
+                } else if (v == 24) {
+                  underline = false;
                 } else if (v == 39) {
                   fg = _defaultFgRgb;
                 } else if (v == 49) {
@@ -703,7 +711,8 @@ class DiscordStreamWindow {
         if (col < c) {
           final idx = rowBase + col * 3;
           buf[idx] = cp;
-          buf[idx + 1] = fg | (bold ? _boldFlag : 0);
+          buf[idx + 1] =
+              fg | (bold ? _boldFlag : 0) | (underline ? _underlineFlag : 0);
           buf[idx + 2] = bg;
           col++;
         }
@@ -1086,6 +1095,45 @@ void _paintTerminal(int hwnd, _TerminalIsoState st) {
               dxPtr,
             );
           }
+        }
+
+        // Pass 3: SGR 4 underlines (coalesced per contiguous fgRgb run)
+        final ulTop = (py + ch - max<int>(2, ch ~/ 8)).toInt();
+        final ulBot = min<int>(py + ch, ulTop + max<int>(1, ch ~/ 14)).toInt();
+        var ulCol = 0;
+        while (ulCol < cols) {
+          final idx = rowBase + ulCol * 3;
+          final cp = st.localCells[idx];
+          final meta = st.localCells[idx + 1];
+          if ((meta & _underlineFlag) == 0 ||
+              cp == 0x2580 ||
+              cp == 0x2584 ||
+              cp == 0x2588) {
+            ulCol++;
+            continue;
+          }
+          final ulStart = ulCol;
+          final ulFg = meta & 0x00FFFFFF;
+          while (ulCol < cols) {
+            final cIdx = rowBase + ulCol * 3;
+            final cCp = st.localCells[cIdx];
+            final cMeta = st.localCells[cIdx + 1];
+            if ((cMeta & _underlineFlag) == 0 ||
+                (cMeta & 0x00FFFFFF) != ulFg ||
+                cCp == 0x2580 ||
+                cCp == 0x2584 ||
+                cCp == 0x2588) {
+              break;
+            }
+            ulCol++;
+          }
+          fillBox(
+            _padX + ulStart * cw,
+            ulTop,
+            _padX + ulCol * cw,
+            ulBot,
+            ulFg,
+          );
         }
       }
     }

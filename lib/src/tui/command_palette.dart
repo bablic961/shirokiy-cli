@@ -571,6 +571,8 @@ List<StudioAction> buildStudioCommandActions({
   required void Function() cycleProfile,
   required void Function(String toast) setToast,
   required void Function() requestQuit,
+  void Function()? togglePsxCdMode,
+  void Function()? openPsxVinylMode,
 }) {
   final actions = <StudioAction>[
     // Themes (5)
@@ -615,7 +617,31 @@ List<StudioAction> buildStudioCommandActions({
         },
       ),
 
-    // Stage views (4)
+    // Stage views (5) + isolated 3D PSX CD Player & Vinyl Turntable modes
+    if (togglePsxCdMode != null)
+      StudioAction(
+        id: 'mode.psx_cd',
+        category: 'Сцена',
+        title: '3D PSX CD-плеер и полка с альбомами (PS1)',
+        keywords: 'psx ps1 3d cd player discman shelf полка диск',
+        shortcut: 'F5',
+        onRun: () {
+          togglePsxCdMode();
+          setToast('Переключение режима 3D PSX CD-плеера');
+        },
+      ),
+    if (openPsxVinylMode != null)
+      StudioAction(
+        id: 'mode.psx_vinyl',
+        category: 'Сцена',
+        title: '3D Виниловый проигрыватель и ящик с пластинками (SL-1200X)',
+        keywords: 'vinyl lp turntable record player винил пластинка вертушка проигрыватель 3d psx',
+        shortcut: 'F6',
+        onRun: () {
+          openPsxVinylMode();
+          setToast('Переключение режима 3D винилового проигрывателя');
+        },
+      ),
     for (final sv in StudioStageView.values)
       StudioAction(
         id: 'stage.${sv.name}',

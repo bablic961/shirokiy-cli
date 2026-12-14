@@ -234,6 +234,33 @@ class DownloadService {
       for (var i = 0; i < workerCount; i++) worker(),
     ]);
 
+    // Automatic single sequential retry pass for any transient track download failures
+    final failedIndices = <int>[
+      for (var i = 0; i < tracks.length; i++)
+        if (slots[i] == null) i,
+    ];
+    if (failedIndices.isNotEmpty && failedIndices.length < tracks.length) {
+      for (final idx in failedIndices) {
+        final remote = tracks[idx];
+        onProgress?.call(
+          completed,
+          tracks.length,
+          'Повтор: ${remote.title}',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        try {
+          final saved = await downloadTrack(
+            remote,
+            qualityMode: qualityMode,
+            targetPlaylistId: null,
+          );
+          slots[idx] = saved;
+        } catch (e) {
+          errors.add(e);
+        }
+      }
+    }
+
     final ordered = <Track>[
       for (final t in slots)
         if (t != null) t,
